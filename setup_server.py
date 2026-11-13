@@ -5,6 +5,7 @@ Execute com `python setup_server.py` e abra http://127.0.0.1:8765.
 
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime
 import hashlib
 import json
 import logging
@@ -12,14 +13,18 @@ from pathlib import Path
 import secrets
 import sys
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import cv2
 import numpy as np
 import yaml
-from capture.source import SourceFailure, open_source, probe_source as safe_probe_source, safe_release
-from integrations.onvif_discovery import discover
-from integrations.onvif_client import get_streams
+from config import load_config as load_yaml_config
+from capture.source import SourceFailure, is_network_source, open_source, probe_source as safe_probe_source, safe_release
+from capture.redaction import install_log_redaction, redact_text
+from recording.review import case_directory, case_path, list_cases, review_case
+from integrations.rtmp_ingest import RtmpIngestManager, read_url, suggested_lan_ip, valid_key
+from integrations.telegram_pairing import TelegramPairing, TelegramPairingError, TOKEN_ENV
+from observability.logging_setup import configure_logging
 
 if getattr(sys, "frozen", False):
     EXECUTABLE_DIR = Path(sys.executable).resolve().parent
@@ -29,6 +34,7 @@ if getattr(sys, "frozen", False):
     ROOT = packaged_core if (packaged_core / "config").is_dir() else EXECUTABLE_DIR
 else:
     ROOT = Path(__file__).resolve().parent
+configure_logging(ROOT, "configurator", persist=getattr(sys, "frozen", False))
 CONFIG_PATH = ROOT / "config" / "config.yaml"
 RUNTIME_STATUS_PATH = ROOT / "runtime_status.json"
 DISPLAY_CONTROL_PATH = ROOT / "runtime_display.json"
@@ -39,11 +45,30 @@ PREVIEW_AUTHORIZATION_TTL_SECONDS = 120
 LOGGER = logging.getLogger("vigilai.setup")
 if not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+install_log_redaction()
 
 
 def load_config():
-    with CONFIG_PATH.open("r", encoding="utf-8") as file:
-        return yaml.safe_load(file) or {}
+    return load_yaml_config(str(CONFIG_PATH))
+
+
+def saved_rtmp_keys():
+    cameras = load_config().get("capture", {}).get("cameras", []) or []
+    return {
+        key for camera in cameras
+        if camera.get("source_type") == "rtmp_push"
+        for key in [camera.get("rtmp_key", "")]
+        if valid_key(key) and camera.get("source") == read_url(key)
+    }
+
+
+RTMP_BINARY = (EXECUTABLE_DIR / "mediamtx.exe") if getattr(sys, "frozen", False) else (ROOT / "state" / "mediamtx" / "mediamtx.exe")
+RTMP_MANAGER = RtmpIngestManager(ROOT, RTMP_BINARY, saved_rtmp_keys)
+RTMP_UI_SCRIPT = Path(getattr(sys, "_MEIPASS", ROOT)) / "ui" / "rtmp_setup.js"
+FAVICON_PATH = Path(getattr(sys, "_MEIPASS", ROOT)) / "ui" / "favicon.svg"
+CONFIGURATOR_UI_CSS = Path(getattr(sys, "_MEIPASS", ROOT)) / "ui" / "configurator_ui.css"
+CONFIGURATOR_UI_SCRIPT = Path(getattr(sys, "_MEIPASS", ROOT)) / "ui" / "configurator_ui.js"
+TELEGRAM_PAIRING = TelegramPairing()
 
 
 def save_config(config):
@@ -99,97 +124,44 @@ def probe_source(source):
     return opened, width, height
 
 
-def webcam_options():
-    # A lista real e preenchida por /webcams somente quando o usuario pede a
-    # deteccao. Nunca apresente indices presumidos ao carregar o painel.
-    return ""
-
-
-def detect_webcams():
-    """Return only webcam indices that OpenCV can actually open and read."""
-    config = load_config()
-    configured = config.get("capture", {}).get("cameras", []) or []
-    linked = {str(camera.get("source")) for camera in configured}
-    devices = []
-    misses = 0
-    found_one = False
-    # OpenCV does not expose a portable, non-opening enumeration API. Probe a
-    # bounded set only on the explicit detection action, never while rendering
-    # the page. A linked source remains unavailable for a new record.
-    for index in range(10):
-        if str(index) in linked:
-            continue
-        opened, width, height, _failure = safe_probe_source(str(index))
-        if opened:
-            devices.append({"index": index, "label": f"Webcam {index} ({width}x{height})"})
-            found_one = True
-            misses = 0
-        else:
-            misses += 1
-        if found_one and misses >= 2:
-            break
-    return devices
+def valid_rtmp_url(source):
+    try:
+        parsed = urlsplit(source)
+        port = parsed.port
+        return (
+            parsed.scheme.lower() in {"rtmp", "rtmps"}
+            and bool(parsed.hostname and parsed.path.strip("/"))
+            and (port is None or port > 0)
+            and not any(character.isspace() for character in source)
+        )
+    except ValueError:
+        return False
 
 
 class SetupHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if urlsplit(self.path).path == "/webcams":
+        route = urlsplit(self.path).path
+        if route == "/favicon.svg":
             try:
-                devices = detect_webcams()
-                return self._json(devices)
-            except Exception:
-                LOGGER.exception("Falha ao detectar webcams")
-                return self._respond(
-                    "[WEBCAM_DISCOVERY_ERROR] Nao foi possivel detectar webcams. Consulte o log do configurador.",
-                    500,
-                    "text/plain; charset=utf-8",
-                )
-        if urlsplit(self.path).path == "/onvif/streams":
-            query = parse_qs(urlsplit(self.path).query)
-            try:
-                user = query.get("user", [""])[0]
-                password = query.get("password", [""])[0]
-                xaddr = query.get("xaddr", [""])[0].strip()
-                host = query.get("host", [""])[0].strip()
-                candidates = [xaddr] if xaddr else []
-                if host:
-                    base = host if host.startswith(("http://", "https://")) else f"http://{host}"
-                    candidates.extend(
-                        [
-                            f"{base}/onvif/device_service",
-                            f"{base}/onvif/services",
-                        ]
-                    )
-                if not candidates:
-                    raise ValueError("Informe o endereço do serviço ONVIF.")
-                errors = []
-                for candidate in dict.fromkeys(candidates):
-                    try:
-                        streams = get_streams(candidate, user, password)
-                        if streams:
-                            return self._json(streams)
-                    except Exception as error:
-                        errors.append(str(error))
-                detail = errors[-1] if errors else "nenhum perfil de vídeo foi informado"
-                raise RuntimeError(detail)
-            except Exception as error:
-                LOGGER.exception("Falha ao obter stream ONVIF")
-                return self._respond(f"[ONVIF_STREAM_ERROR] Falha ONVIF: {error}", 502, "text/plain; charset=utf-8")
-        if urlsplit(self.path).path == "/discover":
-            try:
-                devices = discover()
-            except Exception:
-                LOGGER.exception("Falha na descoberta ONVIF")
-                return self._respond("[ONVIF_DISCOVERY_ERROR] Não foi possível buscar câmeras ONVIF. Consulte o log do configurador.", 502, "text/plain; charset=utf-8")
-            data = json.dumps(devices, ensure_ascii=False).encode("utf-8")
+                data = FAVICON_PATH.read_bytes()
+            except OSError:
+                LOGGER.exception("Falha ao carregar o favicon")
+                return self._respond("Ícone indisponível.", 500, "text/plain; charset=utf-8")
             self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", "image/svg+xml")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
-            return
+            return self.wfile.write(data)
+        if route == "/test" and not hasattr(self, "_post_values"):
+            return self._respond("Use POST para enviar dados da fonte.", 405, "text/plain; charset=utf-8")
+        if route == "/snapshot":
+            return self._respond("Use a prévia autorizada da câmera.", 410, "text/plain; charset=utf-8")
+        if route == "/cases":
+            return self._show_cases()
+        if route == "/cases/download":
+            return self._download_case()
         if urlsplit(self.path).path == "/test":
-            query = parse_qs(urlsplit(self.path).query)
+            query = self._post_values
             source = query.get("source", [""])[0]
             source_type = query.get("type", [""])[0]
             camera_name = query.get("name", [""])[0].strip()
@@ -202,26 +174,29 @@ class SetupHandler(BaseHTTPRequestHandler):
                               for camera in current_config.get("capture", {}).get("cameras", [])}
             if not camera_name:
                 return self._respond("Informe o nome da câmera antes de testar.", 400, "text/plain; charset=utf-8")
-            if source_type == "webcam" and not source.isdigit():
-                return self._respond("Selecione uma webcam disponível antes de testar.", 400, "text/plain; charset=utf-8")
+            if source_type not in {"ip", "rtmp"} or source.isdigit():
+                return self._respond("Selecione uma fonte RTSP ou RTMP válida.", 400, "text/plain; charset=utf-8")
             if source_type == "ip" and not source.lower().startswith(("rtsp://", "rtsps://")):
                 return self._respond("Preencha protocolo, endereço IP, porta e caminho RTSP.", 400, "text/plain; charset=utf-8")
-            if source_type == "file" and not source:
-                return self._respond("Informe o caminho do arquivo de vídeo antes de testar.", 400, "text/plain; charset=utf-8")
+            if source_type == "rtmp" and not valid_rtmp_url(source):
+                return self._respond("Informe uma URL de leitura RTMP ou RTMPS válida.", 400, "text/plain; charset=utf-8")
             if source in linked_sources:
                 return self._respond(f"Esta fonte já está vinculada à câmera {escape(linked_sources[source])}. Edite esse cadastro para alterar a fonte.", 409, "text/plain; charset=utf-8")
             if not source:
                 return self._respond("Preencha os campos obrigatórios antes de testar.", 400, "text/plain; charset=utf-8")
-            opened, width, height, failure = safe_probe_source(source)
-            is_network = source.lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
+            opened, width, height, failure = safe_probe_source(source, log_failure=False)
+            is_network = is_network_source(source)
             if opened:
                 message = f"Conexão funcionando: {width}x{height}."
+                LOGGER.info("Teste de fonte aprovado: câmera=%s tipo=%s resolução=%dx%d",
+                            camera_name, source_type, width, height)
             elif is_network:
-                message = "Falha na conexão com a câmera IP/NVR. Verifique o IP, a porta, usuário, senha e o caminho RTSP."
+                message = "Falha na conexão com o stream. Verifique endereço, porta, credenciais e se há vídeo publicado."
             else:
                 message = "Não foi possível abrir a fonte de vídeo."
             if failure is not None:
-                LOGGER.warning("Teste rejeitado para %r: %s (%s)", source, failure.public_message(), failure.detail)
+                LOGGER.warning("camera=%s operacao=testar_fonte tipo=%s codigo=%s resultado=sem_imagem",
+                               camera_name, source_type, failure.code)
                 message = f"{message} {failure.public_message()} Consulte o log do processo para detalhes."
             headers = {"X-Vigil-Preview-Token": issue_preview_authorization(source)} if opened else None
             return self._respond(message, 200 if opened else 502, "text/plain; charset=utf-8", headers)
@@ -239,11 +214,11 @@ class SetupHandler(BaseHTTPRequestHandler):
                 cap, frame, _backend = open_source(source)
                 opened = True
             except SourceFailure as error:
-                LOGGER.warning("Snapshot rejeitado para %r: %s (%s)", source, error.public_message(), error.detail)
+                LOGGER.warning("Snapshot rejeitado: codigo=%s", error.code)
                 opened = False
                 error_message = f"{error.public_message()} Consulte o log do processo para detalhes."
             except Exception:
-                LOGGER.exception("Erro inesperado ao obter snapshot da fonte %r", source)
+                LOGGER.exception("Erro inesperado ao obter snapshot da fonte")
                 opened = False
                 error_message = "[SNAPSHOT_ERROR] O snapshot falhou. Consulte o log do processo para detalhes."
             finally:
@@ -272,8 +247,8 @@ class SetupHandler(BaseHTTPRequestHandler):
         config = load_config()
         zone = config.get("events", {}).get("restricted_zone", [0, 0, 1, 1])
         recording = config.get("recording", {})
-        legacy_source = config.get("capture", {}).get("source")
-        source = "" if legacy_source is None else str(legacy_source)
+        default_evidence_clip = max(2, min(60, int(config.get("pilot", {}).get("evidence_clip_seconds", 30))))
+        source = ""
         cameras = config.get("capture", {}).get("cameras", [])
         default_detection_classes = ["person", "backpack", "handbag", "suitcase"]
         detection_catalog = [
@@ -308,6 +283,8 @@ class SetupHandler(BaseHTTPRequestHandler):
             return "<span style='display:inline-block;position:relative;width:22px;height:15px;border-radius:3px;background:#667085'><span style='position:absolute;right:-5px;top:4px;width:6px;height:7px;border-radius:1px;background:#667085'></span><span style='position:absolute;left:6px;top:3px;width:9px;height:9px;border:2px solid #fff;border-radius:50%'></span></span>"
 
         def camera_runtime_state(camera):
+            if str(camera.get("source", "")).isdigit():
+                return "Fonte não suportada", "#b42318", "inactive"
             configured = camera.get("enabled", True) not in (False, 0, "false", "0")
             if not configured:
                 return "Desativada", "#98a2b3", "inactive"
@@ -334,12 +311,14 @@ class SetupHandler(BaseHTTPRequestHandler):
         camera_rows = "".join(camera_row(camera, index) for index, camera in enumerate(cameras))
         camera_data = json.dumps(cameras, ensure_ascii=False).replace("</", "<\\/")
         overview_cards = "".join(f"<div style='padding:14px;border:1px solid #e4e9f2;border-radius:10px;background:#f8fafc'><strong>{escape(str(camera.get('name', 'Câmera')))}</strong><br><span class='hint'>Fonte cadastrada · aguardando runtime</span></div>" for camera in cameras)
-        page = f"""<!doctype html><html lang='pt-BR'><meta charset='utf-8'><title>VIGIL.AI</title>
+        page = f"""<!doctype html><html lang='pt-BR'><meta charset='utf-8'><title>VIGIL.AI</title><link rel='icon' type='image/svg+xml' href='/favicon.svg'>
 <style>*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#172033;background:linear-gradient(135deg,#eef4ff,#f8fafc)}}main{{max-width:860px;margin:38px auto;padding:34px;background:#fff;border:1px solid #e4e9f2;border-radius:18px;box-shadow:0 18px 45px rgba(37,55,88,.12)}}h1{{margin:5px 0 4px;font-size:30px}}.eyebrow{{margin:0;color:#4169e1;text-transform:uppercase;letter-spacing:.12em;font-size:12px;font-weight:800}}.intro{{margin:0 0 26px;color:#667085}}form{{display:grid;gap:13px}}label{{display:block;margin-top:4px;font-weight:700;color:#344054}}input,select{{width:100%;padding:11px 12px;margin-top:5px;border:1px solid #d0d5dd;border-radius:9px;background:#fff;color:#172033;font:inherit}}input:focus,select:focus{{outline:3px solid #dbe5ff;border-color:#4169e1}}.actions{{display:flex;gap:10px;flex-wrap:wrap;margin-top:5px}}button{{padding:11px 16px;border:0;border-radius:9px;background:#4169e1;color:white;font:600 14px inherit;cursor:pointer}}button:hover{{background:#3154bd;transform:translateY(-1px)}}button.secondary{{background:#e9efff;color:#3154bd}}.status{{display:none;margin-top:8px;padding:9px 11px;border-radius:8px;font-size:13px;font-weight:600}}.status.success{{display:block;color:#16794b;background:#e8f7ef;border:1px solid #a8e0c2}}.status.error{{display:block;color:#b42318;background:#fef0ef;border:1px solid #f5b8b3}}hr{{border:0;border-top:1px solid #e7ebf2;margin:30px 0 24px}}h2{{margin:0 0 12px;font-size:20px}}.preview-shell{{position:relative;margin-top:14px;min-height:80px;border-radius:12px;overflow:hidden;background:#f1f4f8}}.preview-shell img{{display:none;max-width:100%;width:640px}}.preview-shell canvas{{display:none;position:absolute;left:0;top:0;cursor:crosshair}}.hint{{color:#667085;font-size:13px;margin:6px 0 0}}@media(max-width:650px){{main{{margin:0;border-radius:0;padding:22px}}h1{{font-size:25px}}}}</style>
-<main><p class='eyebrow'>VIGIL.AI · VIGILÂNCIA INTELIGENTE</p><h1>Monitoramento</h1><p class='intro'>Acompanhe suas câmeras e gerencie as fontes do sistema.</p><label>Seção</label><select id='sectionSelect' onchange='switchSection()'><option value='overview'>Monitoramento</option><option value='register'>Cadastrar câmera</option><option value='discover'>Encontrar câmeras ONVIF</option><option value='registered'>Câmeras cadastradas</option></select><div id='overviewSection'><h2>Visão geral</h2><p class='hint'>{len(cameras)} câmera(s) cadastrada(s). O processamento é iniciado pelo programa principal.</p><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px'>{overview_cards or '<div class="hint">Nenhuma câmera cadastrada ainda. Use o menu acima para começar.</div>'}</div></div><form id='cameraForm' method='post' onsubmit='return validateSave()'><h2 id='formTitle'>Cadastrar câmera</h2>
-<label>Tipo de fonte</label><select id='sourceType' onchange='updateSourceMode()'><option value='webcam'>Webcam do notebook/USB</option><option value='onvif'>Câmera ONVIF (Wi-Fi ou rede)</option><option value='ip'>Câmera de rede (RTSP manual)</option></select>
-<section id='webcamControls' class='source-panel'><div class='field-heading'><label>Webcam *</label><button id='detectWebcamsButton' class='secondary compact-button' type='button' onclick='detectWebcams()'>Detectar webcams</button></div><select id='webcamDevices' name='webcam_source' onchange="document.getElementById('source').value=this.value"><option value=''>Selecione uma webcam</option>{webcam_options()}</select><p class='hint'>A câmera só é acessada ao detectar dispositivos ou testar a conexão.</p></section>
- <div id='ipControls' style='display:none'><div id='onvifDiscovery'><button class='secondary' type='button' onclick='discoverCameras()'>Buscar câmeras ONVIF</button><select id='onvifDevices' style='display:none;margin-top:10px' onchange='selectDiscoveredCamera()'></select></div><label>Usuário *</label><input id='rtspUser' placeholder='usuário da câmera'><label>Senha *</label><input id='rtspPassword' type='password' placeholder='senha da câmera'><label>Endereço IP ou host *</label><input id='rtspHost' placeholder='192.168.1.50' readonly><div id='manualRtsp'><label>Fabricante</label><select id='vendor' onchange='buildPresetPath()'><option value='intelbras'>Intelbras / Dahua</option><option value='hikvision'>Hikvision</option><option value='custom'>Outro (caminho personalizado)</option></select><label>Canal</label><input id='channel' type='number' min='1' value='1' onchange='buildPresetPath()'><label>Stream</label><select id='stream' onchange='buildPresetPath()'><option value='main'>Principal</option><option value='sub'>Secundário</option></select><label>Protocolo *</label><select id='protocol'><option value='rtsp'>RTSP</option><option value='rtsps'>RTSPS</option></select><label>Porta *</label><input id='rtspPort' value='554' placeholder='554'><label>Caminho RTSP *</label><input id='rtspPath' placeholder='/caminho/da/camera' readonly></div></div>
+<main><p class='eyebrow'>VIGIL.AI · VIGILÂNCIA INTELIGENTE</p><h1>Monitoramento</h1><p class='intro'>Acompanhe suas câmeras e gerencie as fontes do sistema.</p><label>Seção</label><select id='sectionSelect' onchange='switchSection()'><option value='overview'>Monitoramento</option><option value='register'>Cadastrar câmera</option><option value='registered'>Câmeras cadastradas</option></select><div id='overviewSection'><h2>Visão geral</h2><p class='hint'>{len(cameras)} câmera(s) cadastrada(s). O processamento é iniciado pelo programa principal.</p><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px'>{overview_cards or '<div class="hint">Nenhuma câmera cadastrada ainda. Use o menu acima para começar.</div>'}</div></div><form id='cameraForm' method='post' onsubmit='return validateSave()'><h2 id='formTitle'>Cadastrar câmera</h2>
+<label>Tipo de fonte</label><select id='sourceType' onchange='updateSourceMode()'><option value='ip'>Câmera de rede (RTSP)</option><option value='rtmp_push'>Câmera que envia RTMP</option><option value='rtmp'>Stream RTMP/RTMPS (URL de leitura)</option></select>
+ <div id='ipControls' style='display:none'><label>Usuário</label><input id='rtspUser' placeholder='usuário da câmera'><label>Senha</label><input id='rtspPassword' type='password' placeholder='senha da câmera'><label>Endereço IP ou host *</label><input id='rtspHost' placeholder='192.168.1.50'><label>Fabricante</label><select id='vendor' onchange='buildPresetPath()'><option value='intelbras'>Intelbras / Dahua</option><option value='hikvision'>Hikvision</option><option value='custom'>Outro (caminho personalizado)</option></select><label>Canal</label><input id='channel' type='number' min='1' value='1' onchange='buildPresetPath()'><label>Stream</label><select id='stream' onchange='buildPresetPath()'><option value='main'>Principal</option><option value='sub'>Secundário</option></select><label>Protocolo *</label><select id='protocol'><option value='rtsp'>RTSP</option><option value='rtsps'>RTSPS</option></select><label>Porta *</label><input id='rtspPort' value='554' placeholder='554'><label>Caminho RTSP *</label><input id='rtspPath' placeholder='/caminho/da/camera' readonly></div>
+<div id='rtmpControls' class='source-panel' style='display:none'><label>URL de leitura RTMP/RTMPS *</label><input id='rtmpUrl' type='text' inputmode='url' spellcheck='false' autocomplete='off' placeholder='rtmp://servidor:1935/live/camera'><p class='hint'>Use esta opção se outro servidor já disponibiliza uma URL de leitura. Para uma câmera que envia RTMP, escolha a opção acima.</p></div>
+<section id='rtmpPushControls' class='source-panel' style='display:none;gap:10px;padding:16px;border:1px solid #dbe4f0;border-radius:11px;background:#f8fafc'><p class='hint' style='margin:0'>O VIGIL.AI gera o endereço de envio. Cole esse endereço no aplicativo da câmera e ative a transmissão RTMP.</p><label>Endereço deste computador na rede<input id='rtmpPublishHost' value='{escape(suggested_lan_ip())}' placeholder='Ex.: 192.168.1.10'></label><p class='hint'>Confirme que esse endereço é alcançável pela câmera. Este fluxo está pronto para rede local; pela internet, configure antes o acesso e a proteção da transmissão.</p><button id='createRtmpChannelButton' class='secondary' type='button' onclick='createRtmpChannel()'>Gerar endereço para câmera</button><div id='rtmpPublishDetails' style='display:none'><label>Endereço para configurar na câmera<input id='rtmpPublishUrl' readonly autocomplete='off'></label><button type='button' class='secondary' onclick='copyRtmpAddress()'>Copiar endereço</button><p id='rtmpPublishStatus' class='status' aria-live='polite'></p></div><input id='rtmpKey' name='rtmp_key' type='hidden'></section>
+<section id='linkedRtmpAddress' style='display:none'><label>Endereço de envio vinculado<input id='linkedRtmpValue' readonly></label><p class='hint'>Use este endereço no aplicativo da câmera. A chave permanece a mesma após reiniciar.</p></section>
 <div id='sourceInput' style='display:none'><input id='source' name='source' value='{escape(source)}' type='hidden'></div><p id='status' class='status'></p>
 <input id='cameraId' name='camera_id' type='hidden'><label>Nome da câmera *</label><input name='camera_name' placeholder='Ex.: Entrada, Caixa ou Estoque'>
 <p id='nameStatus' class='status'></p><button class='secondary' type='button' onclick='testConnection()'>Testar conexão</button>
@@ -353,7 +332,7 @@ class SetupHandler(BaseHTTPRequestHandler):
 <input id='zonesJson' name='zones_json' type='hidden'>
 </section>
 <section id='coordinatesPanel' class='form-panel' style='display:none;gap:14px;padding:20px;border:1px solid #dfe6f2;border-radius:14px;background:#fbfcff'><div class='panel-heading' style='display:flex;align-items:flex-start;justify-content:space-between;gap:16px'><div><h3 style='margin:0;color:#172b4d;font-size:17px'>Zona monitorada</h3><p class='hint'>Use a prévia para desenhar a área ou ajuste os limites abaixo.</p></div><span class='coordinate-scale' style='padding:4px 8px;border-radius:999px;background:#e9efff;color:#3154bd;font-size:12px;font-weight:700'>0 a 1</span></div><div class='coordinate-grid' style='display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px'><label style='display:block;margin:0;font-size:13px'>Esquerda<input name='x1' type='number' step='0.0001' min='0' max='1' value='{zone[0]}'></label><label style='display:block;margin:0;font-size:13px'>Topo<input name='y1' type='number' step='0.0001' min='0' max='1' value='{zone[1]}'></label><label style='display:block;margin:0;font-size:13px'>Direita<input name='x2' type='number' step='0.0001' min='0' max='1' value='{zone[2]}'></label><label style='display:block;margin:0;font-size:13px'>Base<input name='y2' type='number' step='0.0001' min='0' max='1' value='{zone[3]}'></label></div></section>
-<section id='recordingSettings' class='form-panel' style='display:none;gap:14px;padding:20px;border:1px solid #dfe6f2;border-radius:14px;background:#fbfcff'><div class='panel-heading'><div><h3 style='margin:0;color:#172b4d;font-size:17px'>Gravação do evento</h3><p class='hint'>Defina quanto vídeo será preservado antes e depois de uma detecção.</p></div></div><div class='recording-grid' style='display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px'><label style='display:block;margin:0;font-size:13px'>Segundos antes<input name='before' type='number' step='1' min='0' value='{int(float(recording.get("before_seconds", 10)))}'></label><label style='display:block;margin:0;font-size:13px'>Segundos depois<input name='after' type='number' step='1' min='0' value='{int(float(recording.get("after_seconds", 5)))}'></label></div></section>
+<section id='recordingSettings' class='form-panel' style='display:none;gap:14px;padding:20px;border:1px solid #dfe6f2;border-radius:14px;background:#fbfcff'><div class='panel-heading'><div><h3 style='margin:0;color:#172b4d;font-size:17px'>Clipe da possível ocorrência</h3><p class='hint'>Quando esta câmera registrar a saída que gera um caso, o clipe mostra metade do tempo antes e metade depois. Padrão: 30 segundos (15 + 15). O vídeo é enviado ao Telegram somente se tiver até 8 MB.</p></div></div><label style='display:block;margin:0;font-size:13px'>Duração total do clipe (segundos)<input id='evidenceClipSeconds' name='evidence_clip_seconds' type='number' step='1' min='2' max='60' required value='{default_evidence_clip}'></label><p id='clipSplitHint' class='hint' style='margin:0' aria-live='polite'></p><div class='panel-heading'><div><h3 style='margin:0;color:#172b4d;font-size:16px'>Clipes de passagem por área</h3><p class='hint'>Estes tempos controlam gravações comuns de entrada em áreas, separadas do clipe de possível ocorrência.</p></div></div><div class='recording-grid' style='display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px'><label style='display:block;margin:0;font-size:13px'>Segundos antes<input name='before' type='number' step='1' min='0' value='{int(float(recording.get("before_seconds", 10)))}'></label><label style='display:block;margin:0;font-size:13px'>Segundos depois<input name='after' type='number' step='1' min='0' value='{int(float(recording.get("after_seconds", 5)))}'></label></div></section>
 <div class='actions'><button id='openCurrent' class='secondary' type='button' style='display:none' onclick='openCurrentCamera()'>Abrir monitoramento</button><button id='saveButton' class='primary' name='action' value='save'>Salvar configuração</button><button id='deleteCurrent' class='delete-current' type='button' style='display:none' onclick='deleteCurrentCamera()'>Excluir câmera</button></div></form><div id='registeredList'><hr><h2>Câmeras cadastradas <span class='section-count'>{len(cameras)}</span></h2><div class='camera-list'>{camera_rows or '<p class="hint">Nenhuma câmera cadastrada.</p>'}</div></div></main></html>"""
         page = page.replace("Vigilai", "VIGIL.AI")
         page = page.replace("font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif", "font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif")
@@ -371,9 +350,7 @@ class SetupHandler(BaseHTTPRequestHandler):
         page = page.replace("<div class='preview-shell'>", "<div class='preview-shell' style='display:inline-block;width:fit-content;max-width:100%'>")
         page = page.replace("img.onerror=()=>{{ img.style.display='none'; canvas.style.display='none'; retryButton.style.display='inline-block'; }}", "img.onerror=()=>{{ img.style.display='none'; canvas.style.display='none'; retryButton.style.display='none'; const message=document.getElementById('previewMessage'); if(message){{ message.textContent='A fonte já está sendo utilizada pelo monitoramento.'; message.style.display='block'; }} }}")
         page = page.replace("<div class='preview-shell'><img id='preview' alt=''><canvas id='zone'></canvas></div>", "<div class='preview-shell'><img id='preview' alt=''><canvas id='zone'></canvas></div><p id='previewMessage' class='hint' style='display:none'>A fonte já está sendo utilizada pelo monitoramento.</p>")
-        page = page.replace("source.value=savedSource;", "source.value=savedSource; if(document.getElementById('linkedSourceValue')) document.getElementById('linkedSourceValue').value=/^[0-9]+$/.test(savedSource)?'Webcam '+savedSource:savedSource;")
-        page = page.replace("function syncSource(){{ if(sourceType.value==='ip'){{ const built=buildRtsp(); if(built) source.value=built; }} }}", "function syncSource(){{ if(sourceType.value==='webcam') source.value=document.getElementById('webcamDevices').value; else if(sourceType.value==='ip'){{ const built=buildRtsp(); if(built) source.value=built; }} }}")
-        page = page.replace("function syncSource(){{ if(sourceType.value==='ip'){{ const built=buildRtsp(); if(built) source.value=built; }} }}", "function syncSource(){{ if(sourceType.value==='webcam') source.value=document.getElementById('webcamDevices').value; else if(sourceType.value==='ip'){{ const built=buildRtsp(); if(built) source.value=built; }} }}")
+        page = page.replace("source.value=savedSource;", "source.value=savedSource; if(document.getElementById('linkedSourceValue')) document.getElementById('linkedSourceValue').value=savedSource;")
         # Posiciona o aviso de conexão imediatamente após o nome da câmera.
         page = page.replace("<p id='status' class='status'></p>\n<input id='cameraId'", "<input id='cameraId'")
         page = page.replace("<p id='nameStatus' class='status'></p>", "<p id='status' class='status'></p><p id='nameStatus' class='status'></p>")
@@ -385,9 +362,10 @@ class SetupHandler(BaseHTTPRequestHandler):
 <div id='previewSection' style='display:none'><hr><h2>Prévia e zona monitorada</h2><button id='retryButton' class='secondary' style='display:none' type='button' onclick='loadPreview()'>Tentar novamente</button>
 <div class='preview-shell'><img id='preview' alt=''><canvas id='zone'></canvas><div id='previewOverlay' style='display:none;position:absolute;inset:0;align-items:center;justify-content:center;color:#f2f4f7;font-size:24px;font-weight:700;background:#000'>OFFLINE</div></div>
 <script>
-const source=document.getElementById('source'), sourceType=document.getElementById('sourceType'), webcamControls=document.getElementById('webcamControls'), ipControls=document.getElementById('ipControls'), onvifDiscovery=document.getElementById('onvifDiscovery'), manualRtsp=document.getElementById('manualRtsp'), sourceInput=document.getElementById('sourceInput'), sourceLabel=document.getElementById('sourceLabel'), img=document.getElementById('preview'), canvas=document.getElementById('zone'), retryButton=document.getElementById('retryButton'), ctx=canvas.getContext('2d'), status=document.getElementById('status'), nameStatus=document.getElementById('nameStatus');
+const source=document.getElementById('source'), sourceType=document.getElementById('sourceType'), ipControls=document.getElementById('ipControls'), rtmpControls=document.getElementById('rtmpControls'), img=document.getElementById('preview'), canvas=document.getElementById('zone'), retryButton=document.getElementById('retryButton'), ctx=canvas.getContext('2d'), status=document.getElementById('status'), nameStatus=document.getElementById('nameStatus');
 const registeredCameras={camera_data};
 const defaultDetectionClasses={default_detection_data};
+const defaultEvidenceClip={default_evidence_clip};
 let configuredZones=[];
 let selectedZoneIndex=0;
 let selectedZoneId='';
@@ -402,23 +380,25 @@ function syncZones(){{ if(!configuredZones.length)return; const index=currentZon
 function addZone(){{ syncZones(); configuredZones.push({{id:'zone_'+Date.now(),name:'',type:'interest',coordinates:[0,0,1,1]}}); const index=configuredZones.length-1; selectedZoneIndex=index; selectedZoneId=String(configuredZones[index].id); selectZone(index,false); }}
 function removeSelectedZone(){{ syncZones(); if(configuredZones.length<=1){{ status.className='status error'; status.style.display='block'; status.textContent='Mantenha pelo menos uma área monitorada.'; return; }} const index=currentZoneIndex(); const removed=configuredZones[index]; configuredZones.splice(index,1); const nextIndex=Math.min(index,configuredZones.length-1); selectedZoneIndex=nextIndex; selectedZoneId=String(configuredZones[nextIndex].id); status.className='status success'; status.style.display='block'; status.textContent='Área "'+removed.name+'" excluída.'; selectZone(nextIndex,false); }}
 function setEditMode(editing){{ document.getElementById('formTitle').textContent=editing?'Editar câmera':'Cadastrar câmera'; document.getElementById('deleteCurrent').style.display=editing?'inline-block':'none'; document.getElementById('recordingSettings').style.display=editing?'none':'block'; }}
-function openCamera(index){{ const camera=registeredCameras[index]; if(!camera)return; document.getElementById('sectionSelect').value='register'; switchSection(); document.getElementById('cameraId').value=camera.id||''; document.getElementById('deleteCurrent').style.display='inline-block'; document.querySelector('[name=camera_name]').value=camera.name||''; const savedSource=String(camera.source??''); sourceType.value=/^[0-9]+$/.test(savedSource)?'webcam':'ip'; updateSourceMode(); source.value=savedSource; if(sourceType.value==='webcam') document.getElementById('webcamDevices').value=savedSource; else {{ try {{ const url=new URL(savedSource); document.getElementById('protocol').value=url.protocol.replace(':',''); document.getElementById('rtspUser').value=decodeURIComponent(url.username||''); document.getElementById('rtspPassword').value=decodeURIComponent(url.password||''); document.getElementById('rtspHost').value=url.hostname||''; document.getElementById('rtspPort').value=url.port||'554'; document.getElementById('rtspPath').value=(url.pathname||'')+(url.search||''); }} catch(error) {{ }} }} ['x1','y1','x2','y2'].forEach((key,i)=>document.querySelector('[name='+key+']').value=(camera.zone||[0,0,1,1])[i]); setDetectionClasses((camera.detection||{}).classes&&camera.detection.classes.length?camera.detection.classes:defaultDetectionClasses); setZones(camera.zones||[{id:'main',name:camera.zone_name||'Área monitorada',type:camera.zone_type||'interest',coordinates:camera.zone||[0,0,1,1]}]); status.className='status success'; status.style.display='block'; status.textContent='Câmera carregada para edição.'; setTimeout(loadPreview,0); }}
+function openCamera(index){{ const camera=registeredCameras[index]; if(!camera)return; document.getElementById('sectionSelect').value='register'; switchSection(); document.getElementById('cameraId').value=camera.id||''; document.getElementById('deleteCurrent').style.display='inline-block'; document.querySelector('[name=camera_name]').value=camera.name||''; const savedSource=String(camera.source??''); const lowerSource=savedSource.toLowerCase(); sourceType.value=(lowerSource.startsWith('rtmp://')||lowerSource.startsWith('rtmps://'))?'rtmp':'ip'; updateSourceMode(); source.value=savedSource; if(sourceType.value==='rtmp') document.getElementById('rtmpUrl').value=savedSource; else {{ try {{ const url=new URL(savedSource); document.getElementById('protocol').value=url.protocol.replace(':',''); document.getElementById('rtspUser').value=decodeURIComponent(url.username||''); document.getElementById('rtspPassword').value=decodeURIComponent(url.password||''); document.getElementById('rtspHost').value=url.hostname||''; document.getElementById('rtspPort').value=url.port||'554'; document.getElementById('rtspPath').value=(url.pathname||'')+(url.search||''); }} catch(error) {{ }} }} ['x1','y1','x2','y2'].forEach((key,i)=>document.querySelector('[name='+key+']').value=(camera.zone||[0,0,1,1])[i]); setDetectionClasses((camera.detection||{}).classes&&camera.detection.classes.length?camera.detection.classes:defaultDetectionClasses); setZones(camera.zones||[{id:'main',name:camera.zone_name||'Área monitorada',type:camera.zone_type||'interest',coordinates:camera.zone||[0,0,1,1]}]); status.className='status success'; status.style.display='block'; status.textContent='Câmera carregada para edição.'; setTimeout(loadPreview,0); }}
 function openCurrentCamera(){{ const name=document.querySelector('[name=camera_name]').value.trim(); if(!name)return; const data=new URLSearchParams({{camera:name}}); fetch('/monitor/open',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:data.toString()}}); }}
 function deleteCurrentCamera(){{ const cameraId=document.getElementById('cameraId').value, name=document.querySelector('[name=camera_name]').value; if(!cameraId||!confirm('Excluir a câmera '+name+'?')) return; const data=new URLSearchParams({action:'delete',camera_id:cameraId}); fetch('/',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:data}}).then(response=>{{ if(response.ok) location.reload(); else alert('Não foi possível excluir a câmera.'); }}).catch(()=>alert('Não foi possível excluir a câmera.')); }}
- function simplifyMenu(){{ const menu=document.getElementById('sectionSelect'); const overviewOption=menu.querySelector("option[value='overview']"); if(overviewOption) overviewOption.remove(); const discover=menu.querySelector("option[value='discover']"); if(discover) discover.remove(); const overview=document.getElementById('overviewSection'); if(overview) overview.remove(); menu.querySelector("option[value='register']").textContent='Adicionar câmera'; menu.querySelector("option[value='registered']").textContent='Câmeras cadastradas'; document.querySelector('h1').textContent='Configuração do VIGIL.AI'; document.querySelector('.intro').textContent='Cadastre câmeras, defina zonas e ajuste as fontes do sistema.'; }}
+ function simplifyMenu(){{ const menu=document.getElementById('sectionSelect'); const overviewOption=menu.querySelector("option[value='overview']"); if(overviewOption) overviewOption.remove(); const overview=document.getElementById('overviewSection'); if(overview) overview.remove(); menu.querySelector("option[value='register']").textContent='Adicionar câmera'; menu.querySelector("option[value='registered']").textContent='Câmeras cadastradas'; document.querySelector('h1').textContent='Configuração do VIGIL.AI'; document.querySelector('.intro').textContent='Cadastre câmeras, defina zonas e ajuste as fontes do sistema.'; }}
 function switchSection(){{ const section=document.getElementById('sectionSelect').value, form=document.getElementById('cameraForm'), list=document.getElementById('registeredList'), preview=document.getElementById('previewSection'); form.style.display=section==='register'?'grid':'none'; list.style.display=section==='registered'?'block':'none'; preview.style.display=section==='register'?'block':'none'; if(section==='register' && !document.getElementById('cameraId').value) setEditMode(false); }}
-let lastSourceType='webcam';
+let lastSourceType='ip';
 function buildRtsp(){{ const user=document.getElementById('rtspUser').value, pass=document.getElementById('rtspPassword').value, host=document.getElementById('rtspHost').value.trim(), port=document.getElementById('rtspPort').value.trim()||'554', path=document.getElementById('rtspPath').value.trim(); if(!host) return ''; const auth=user ? encodeURIComponent(user)+(pass?':'+encodeURIComponent(pass):'')+'@' : ''; return document.getElementById('protocol').value+'://'+auth+host+':'+port+(path?(path.startsWith('/')?path:'/'+path):''); }}
 function buildPresetPath(){{ const vendor=document.getElementById('vendor').value, channel=document.getElementById('channel').value||'1', stream=document.getElementById('stream').value, path=document.getElementById('rtspPath'); if(vendor==='intelbras') path.value='/cam/realmonitor?channel='+channel+'&subtype='+(stream==='main'?'0':'1'); else if(vendor==='hikvision') path.value='/Streaming/Channels/'+channel+(stream==='main'?'01':'02'); else {{ path.readOnly=false; path.value=''; return; }} path.readOnly=true; }}
-function detectWebcams(){{ const button=document.getElementById('detectWebcamsButton'), select=document.getElementById('webcamDevices'); button.disabled=true; button.textContent='Detectando webcams...'; select.innerHTML='<option value="">Detectando...</option>'; fetch('/webcams').then(async response=>{{ const devices=await response.json(); if(!response.ok) throw new Error(devices.message||'Falha ao detectar webcams.'); if(!devices.length){{ select.innerHTML='<option value="">Nenhuma webcam dispon?vel</option>'; source.value=''; status.className='status error'; status.style.display='block'; status.textContent='Nenhuma webcam real dispon?vel para cadastro.'; return; }} select.innerHTML='<option value="">Selecione uma webcam</option>'+devices.map(device=>'<option value="'+device.index+'">'+device.label+'</option>').join(''); status.className='status'; status.style.display='none'; }}).catch(error=>{{ select.innerHTML='<option value="">Falha ao detectar webcams</option>'; source.value=''; status.className='status error'; status.style.display='block'; status.textContent=error.message||'N?o foi poss?vel detectar webcams. Consulte o log do configurador.'; }}).finally(()=>{{ button.disabled=false; button.textContent='Detectar webcams'; }}); }}
-function discoverCameras(){{ const select=document.getElementById('onvifDevices'); select.style.display='block'; select.innerHTML='<option>Procurando câmeras...</option>'; fetch('/discover').then(response=>response.json()).then(devices=>{{ if(!devices.length){{ select.innerHTML='<option value="">Nenhuma câmera ONVIF encontrada</option>'; status.className='status error'; status.style.display='block'; status.textContent='Nenhuma câmera ONVIF encontrada. Verifique se o equipamento está na mesma rede e se o ONVIF está habilitado.'; source.value=''; return; }} status.style.display='none'; select.innerHTML='<option value="">Selecione uma câmera encontrada</option>'+devices.map((d,i)=>'<option value="'+i+'">'+d.ip+' — '+d.xaddr+'</option>').join(''); select.devices=devices; }}).catch(()=>{{ select.innerHTML='<option value="">Falha ao buscar câmeras</option>'; status.className='status error'; status.style.display='block'; status.textContent='Não foi possível procurar câmeras ONVIF nesta rede.'; }}); }}
-function addRtspCredentials(uri){{ try{{ const url=new URL(uri); const user=document.getElementById('rtspUser').value.trim(), pass=document.getElementById('rtspPassword').value; if(user) url.username=user; if(pass) url.password=pass; return url.toString(); }}catch(error){{ return uri; }} }}
-function selectDiscoveredCamera(){{ const select=document.getElementById('onvifDevices'), device=select.devices&&select.devices[select.value]; if(!device)return; const host=document.getElementById('rtspHost'); host.value=device.ip; host.readOnly=true; source.value=''; status.className='status success'; status.style.display='block'; status.textContent='Câmera encontrada. Preencha usuário e senha e teste a conexão.'; }}
-function syncSource(){{ if(sourceType.value==='webcam') source.value=document.getElementById('webcamDevices').value; else if(sourceType.value==='ip'){{ const built=buildRtsp(); if(built) source.value=built; }} else if(sourceType.value==='onvif' && source.value) source.value=addRtspCredentials(source.value); }}
+function syncSource(){{ if(sourceType.value==='ip') source.value=buildRtsp(); else if(sourceType.value==='rtmp') source.value=document.getElementById('rtmpUrl').value.trim(); }}
 function validateSave(){{ syncSource(); syncDetection(); syncZones(); const name=document.querySelector('[name=camera_name]').value.trim(); nameStatus.className='status'; nameStatus.style.display='none'; if(!name){{ nameStatus.className='status error'; nameStatus.style.display='block'; nameStatus.textContent='Informe um nome para a câmera antes de salvar.'; return false; }} return true; }}
-function updateSourceMode(){{ const type=sourceType.value; if(type!==lastSourceType){{ source.value=''; document.getElementById('webcamDevices').value=''; ['rtspUser','rtspPassword','rtspHost','rtspPath'].forEach(id=>document.getElementById(id).value=''); img.src=''; img.style.display='none'; canvas.style.display='none'; retryButton.style.display='none'; status.className='status'; status.textContent=''; status.style.display='none'; }} lastSourceType=type; webcamControls.style.display=type==='webcam'?'block':'none'; ipControls.style.display=(type==='ip'||type==='onvif')?'block':'none'; onvifDiscovery.style.display=type==='onvif'?'block':'none'; manualRtsp.style.display=type==='ip'?'block':'none'; document.getElementById('rtspHost').readOnly=type==='onvif'; if(type==='ip') buildPresetPath(); }}
-function testConnection(){{ syncSource(); status.className='status'; status.style.display='block'; const type=sourceType.value; if(type==='webcam' && !/^[0-9]+$/.test(source.value)){{ status.className='status error'; status.textContent='Selecione uma webcam disponível antes de testar.'; return; }} if(type==='ip' && (!document.getElementById('rtspHost').value.trim() || !document.getElementById('rtspPort').value.trim() || !document.getElementById('rtspPath').value.trim())){{ status.className='status error'; status.textContent='Preencha endereço IP, porta e caminho RTSP antes de testar.'; return; }} if(type==='onvif' && (!document.getElementById('rtspHost').value.trim() || !document.getElementById('rtspUser').value.trim() || !document.getElementById('rtspPassword').value.trim())){{ status.className='status error'; status.textContent='Preencha endereço, usuário e senha ONVIF antes de testar.'; return; }} if(type==='onvif' && !source.value){{ status.textContent='Obtendo o stream ONVIF pelo endereço informado...'; const onvifSelect=document.getElementById('onvifDevices'), onvifDevice=onvifSelect.devices&&onvifSelect.devices[onvifSelect.value], params=new URLSearchParams({{xaddr:onvifDevice?onvifDevice.xaddr:'',host:document.getElementById('rtspHost').value.trim(),user:document.getElementById('rtspUser').value,password:document.getElementById('rtspPassword').value}}); fetch('/onvif/streams?'+params.toString()).then(async response=>{{ const streams=await response.json(); if(!response.ok||!streams.length) throw new Error('Não foi possível obter um stream ONVIF para esse endereço.'); source.value=addRtspCredentials(streams[0].uri); testConnection(); }}).catch(error=>{{ status.className='status error'; status.textContent=error.message||'Não foi possível obter o stream ONVIF.'; }}); return; }} status.textContent='Testando conexão...'; fetch('/test?type='+encodeURIComponent(type)+'&source='+encodeURIComponent(source.value)+'&name='+encodeURIComponent(document.querySelector('[name=camera_name]').value)).then(async response=>{{ const message=await response.text(); status.className='status '+(response.ok?'success':'error'); status.textContent=message; if(response.ok) loadPreview(); }}).catch(error=>{{ status.className='status error'; status.textContent='Nao foi possivel testar a fonte: '+(error.message||'falha de comunicacao com o painel. Consulte o log do configurador.'); }}); }}
-function loadPreview(){ if(!source.value){{ return; }} const overlay=document.getElementById('previewOverlay'); retryButton.style.display='none'; if(overlay) overlay.style.display='none'; img.style.display='none'; canvas.style.display='none'; img.onload=()=>{{ if(overlay) overlay.style.display='none'; img.style.display='block'; canvas.style.display='block'; retryButton.style.display='none'; canvas.width=img.clientWidth; canvas.height=img.clientHeight; drawZone(); }}; img.onerror=()=>{{ img.style.display='none'; canvas.style.display='none'; if(overlay){{ overlay.textContent=sourceType.value==='webcam'?'Câmera/NVR sendo utilizada':'OFFLINE'; overlay.style.display='flex'; }} retryButton.style.display='inline-block'; clearTimeout(window.previewRetryTimer); window.previewRetryTimer=setTimeout(loadPreview,5000); }}; img.src='/stream?source='+encodeURIComponent(source.value)+'&t='+Date.now(); clearInterval(window.previewPollTimer); window.previewPollTimer=setInterval(()=>{{ if(source.value && previewSection.style.display!=='none') img.src='/stream?source='+encodeURIComponent(source.value)+'&t='+Date.now(); }},1500); }
+function updateSourceMode(){{ const type=sourceType.value; if(type!==lastSourceType){{ source.value=''; ['rtspUser','rtspPassword','rtspHost','rtspPath','rtmpUrl'].forEach(id=>document.getElementById(id).value=''); img.src=''; img.style.display='none'; canvas.style.display='none'; retryButton.style.display='none'; status.className='status'; status.textContent=''; status.style.display='none'; }} lastSourceType=type; ipControls.style.display=type==='ip'?'grid':'none'; rtmpControls.style.display=type==='rtmp'?'grid':'none'; if(type==='ip') buildPresetPath(); }}
+function testConnection(){{
+  syncSource(); status.className='status'; status.style.display='block'; const type=sourceType.value;
+  if(type==='ip' && (!document.getElementById('rtspHost').value.trim() || !document.getElementById('rtspPort').value.trim() || !document.getElementById('rtspPath').value.trim())){{ status.className='status error'; status.textContent='Preencha endereço IP, porta e caminho RTSP antes de testar.'; return; }}
+  if(type==='rtmp' && !(source.value.toLowerCase().startsWith('rtmp://')||source.value.toLowerCase().startsWith('rtmps://'))){{ status.className='status error'; status.textContent='Informe uma URL RTMP ou RTMPS de leitura.'; return; }}
+  status.textContent='Testando conexão...';
+  fetch('/test?type='+encodeURIComponent(type)+'&source='+encodeURIComponent(source.value)+'&name='+encodeURIComponent(document.querySelector('[name=camera_name]').value)).then(async response=>{{ const message=await response.text(); status.className='status '+(response.ok?'success':'error'); status.textContent=message; if(response.ok) loadPreview(); }}).catch(error=>{{ status.className='status error'; status.textContent='Não foi possível testar a fonte: '+(error.message||'falha de comunicação com o painel. Consulte o log do configurador.'); }});
+}}
+function loadPreview(){ if(!source.value){{ return; }} const overlay=document.getElementById('previewOverlay'); retryButton.style.display='none'; if(overlay) overlay.style.display='none'; img.style.display='none'; canvas.style.display='none'; img.onload=()=>{{ if(overlay) overlay.style.display='none'; img.style.display='block'; canvas.style.display='block'; retryButton.style.display='none'; canvas.width=img.clientWidth; canvas.height=img.clientHeight; drawZone(); }}; img.onerror=()=>{{ img.style.display='none'; canvas.style.display='none'; if(overlay){{ overlay.textContent='OFFLINE'; overlay.style.display='flex'; }} retryButton.style.display='inline-block'; clearTimeout(window.previewRetryTimer); window.previewRetryTimer=setTimeout(loadPreview,5000); }}; img.src='/stream?source='+encodeURIComponent(source.value)+'&t='+Date.now(); clearInterval(window.previewPollTimer); window.previewPollTimer=setInterval(()=>{{ if(source.value && previewSection.style.display!=='none') img.src='/stream?source='+encodeURIComponent(source.value)+'&t='+Date.now(); }},1500); }
 function drawZone(){ ctx.clearRect(0,0,canvas.width,canvas.height); const colors={{products:'#f79009',checkout:'#12b76a',entrance:'#2e90fa',exit:'#f04438',interest:'#ff7a00'}}; configuredZones.forEach((zone,index)=>{{ const [x1,y1,x2,y2]=zone.coordinates.map((value,i)=>value*(i%2?canvas.height:canvas.width)); ctx.strokeStyle=colors[zone.type]||'#ff7a00'; ctx.lineWidth=index===selectedZoneIndex?4:2; ctx.strokeRect(x1,y1,x2-x1,y2-y1); ctx.font='bold 13px sans-serif'; ctx.fillStyle=ctx.strokeStyle; ctx.fillText(zone.name,x1+5,Math.max(15,y1-6)); }}); }
 let start=null; canvas.addEventListener('mousedown',e=>{const r=canvas.getBoundingClientRect();start=[e.clientX-r.left,e.clientY-r.top];}); canvas.addEventListener('mouseup',e=>{if(!start)return;const r=canvas.getBoundingClientRect(),end=[e.clientX-r.left,e.clientY-r.top],x1=Math.min(start[0],end[0])/canvas.width,y1=Math.min(start[1],end[1])/canvas.height,x2=Math.max(start[0],end[0])/canvas.width,y2=Math.max(start[1],end[1])/canvas.height; [['x1',x1],['y1',y1],['x2',x2],['y2',y2]].forEach(([n,v])=>document.querySelector('[name='+n+']').value=v.toFixed(4));start=null;syncZones();drawZone();});
 function refreshSelectedZone(){ syncZones(); drawZone(); }
@@ -433,18 +413,18 @@ updateSourceMode(); simplifyMenu(); setEditMode(false); switchSection();
         page = page.replace("{{", "{").replace("}}", "}")
         page = page.replace("{camera_data}", camera_data)
         page = page.replace("{default_detection_data}", default_detection_data)
+        page = page.replace("{default_evidence_clip}", str(default_evidence_clip))
         page = page.replace("img.onerror=()=>{ img.style.display='none'; canvas.style.display='none'; retryButton.style.display='inline-block'; }", "img.onerror=()=>{ img.style.display='none'; canvas.style.display='none'; retryButton.style.display='none'; const message=document.getElementById('previewMessage'); if(message){ message.textContent='A fonte já está sendo utilizada pelo monitoramento.'; message.style.display='block'; } }")
-        page = page.replace("source.value=savedSource;", "source.value=savedSource; if(document.getElementById('linkedSourceValue')) document.getElementById('linkedSourceValue').value=/^[0-9]+$/.test(savedSource)?'Webcam '+savedSource:savedSource;")
+        page = page.replace("source.value=savedSource;", "source.value=savedSource; if(document.getElementById('linkedSourceValue')) document.getElementById('linkedSourceValue').value=savedSource;")
         page = page.replace("Vigilai", "VIGIL.AI")
-        page = page.replace("</script></div>", """function showEditFields(editing){ const openCurrent=document.getElementById('openCurrent'); if(openCurrent) openCurrent.style.display=editing?'inline-block':'none'; const ids=['sourceTypeLabel','sourceType','webcamControls','ipControls','sourceInput','status','testConnectionButton']; ids.forEach(id=>{ const element=document.getElementById(id); if(element) element.style.display=editing?'none':''; }); const linked=document.getElementById('linkedSource'); if(linked) linked.style.display=editing?'block':'none'; document.getElementById('cameraForm').style.display=editing?'grid':''; document.getElementById('previewSection').style.display=editing?'block':''; document.getElementById('registeredList').style.display='none'; document.getElementById('formTitle').textContent=editing?'Editar câmera':'Cadastrar câmera'; document.getElementById('deleteCurrent').style.display=editing?'inline-block':'none'; document.getElementById('recordingSettings').style.display='block'; if(editing) setMonitoringView(true); else { updateSourceMode(); setMonitoringView(false); } }
-function resetNewCamera(){ document.getElementById('cameraId').value=''; document.querySelector('[name=camera_name]').value=''; sourceType.value='webcam'; source.value=''; document.getElementById('webcamDevices').value=''; ['rtspUser','rtspPassword','rtspHost','rtspPath'].forEach(id=>document.getElementById(id).value=''); ['x1','y1','x2','y2'].forEach((key,i)=>document.querySelector('[name='+key+']').value=[0,0,1,1][i]); setDetectionClasses(defaultDetectionClasses); setZones([{id:'main',name:'Área monitorada',type:'interest',coordinates:[0,0,1,1]}]); img.src=''; img.style.display='none'; canvas.style.display='none'; retryButton.style.display='none'; status.className='status'; status.textContent=''; status.style.display='none'; updateSourceMode(); }
+        page = page.replace("</script></div>", """function showEditFields(editing){ const openCurrent=document.getElementById('openCurrent'); if(openCurrent) openCurrent.style.display=editing?'inline-block':'none'; const ids=['sourceTypeLabel','sourceType','ipControls','rtmpControls','sourceInput','status','testConnectionButton']; ids.forEach(id=>{ const element=document.getElementById(id); if(element) element.style.display=editing?'none':''; }); const linked=document.getElementById('linkedSource'); if(linked) linked.style.display=editing?'block':'none'; document.getElementById('cameraForm').style.display=editing?'grid':''; document.getElementById('previewSection').style.display=editing?'block':''; document.getElementById('registeredList').style.display='none'; document.getElementById('formTitle').textContent=editing?'Editar câmera':'Cadastrar câmera'; document.getElementById('deleteCurrent').style.display=editing?'inline-block':'none'; document.getElementById('recordingSettings').style.display='block'; if(editing) setMonitoringView(true); else { updateSourceMode(); setMonitoringView(false); } }
+function resetNewCamera(){ document.getElementById('cameraId').value=''; document.querySelector('[name=camera_name]').value=''; sourceType.value='ip'; source.value=''; ['rtspUser','rtspPassword','rtspHost','rtspPath','rtmpUrl'].forEach(id=>document.getElementById(id).value=''); ['x1','y1','x2','y2'].forEach((key,i)=>document.querySelector('[name='+key+']').value=[0,0,1,1][i]); setDetectionClasses(defaultDetectionClasses); setZones([{id:'main',name:'Área monitorada',type:'interest',coordinates:[0,0,1,1]}]); img.src=''; img.style.display='none'; canvas.style.display='none'; retryButton.style.display='none'; status.className='status'; status.textContent=''; status.style.display='none'; updateSourceMode(); }
 document.querySelectorAll('.camera-card').forEach(card=>card.addEventListener('click',()=>{ document.getElementById('sectionSelect').value='edit'; showEditFields(true); }));
  document.getElementById('sectionSelect').addEventListener('change',()=>{ if(document.getElementById('sectionSelect').value==='register'){ resetNewCamera(); showEditFields(false); } });
 </script></div>""")
         page = page.replace("<div class='preview-shell'>", "<div class='preview-shell' style='display:inline-block;width:fit-content;max-width:100%'>")
         page = page.replace("if(response.ok) loadPreview();", "if(response.ok){ window.previewToken=response.headers.get('X-Vigil-Preview-Token')||''; setMonitoringView(true); loadPreview(); } else { window.previewToken=''; setMonitoringView(false); retryButton.style.display='inline-block'; }")
         page = page.replace("status.className='status error'; status.style.display='block'; status.textContent='Informe o nome da câmera antes de testar.'", "nameStatus.className='status error'; nameStatus.style.display='block'; nameStatus.textContent='Informe o nome da câmera antes de testar.'")
-        page = page.replace("if(type==='webcam' && !/^[0-9]+$/.test(source.value))", "if(type==='webcam' && !document.getElementById('webcamDevices').value)")
         page = page.replace("+'&source='+encodeURIComponent(source.value))", "+'&source='+encodeURIComponent(source.value)+'&name='+encodeURIComponent(document.querySelector('[name=camera_name]').value))")
         page = page.replace("function testConnection(){{ syncSource(); status.className='status';", "function testConnection(){{ syncSource(); nameStatus.className='status'; nameStatus.style.display='none'; status.className='status'; if(!document.querySelector('[name=camera_name]').value.trim()){{ nameStatus.className='status error'; nameStatus.style.display='block'; nameStatus.textContent='Informe o nome da câmera antes de testar.'; return; }}")
         page = page.replace("</script></div>", """function setMonitoringView(visible){ previewSection.style.display=visible?'block':'none'; const zoneLabel=Array.from(document.querySelectorAll('label')).find(label=>label.textContent.trim().startsWith('Zona')); if(zoneLabel){ zoneLabel.style.display=visible?'block':'none'; let field=zoneLabel.nextElementSibling; for(let i=0;i<4&&field;i++,field=field.nextElementSibling) field.style.display=visible?'block':'none'; } if(!visible){ img.style.display='none'; canvas.style.display='none'; retryButton.style.display='none'; clearInterval(window.previewPollTimer); } }
@@ -456,12 +436,12 @@ setMonitoringView(false);
         page = page.replace("setMonitoringView(false);\n</script></div>", """function handleSave(event){ event.preventDefault(); if(!validateSave()) return false; const button=document.getElementById('saveButton'); button.disabled=true; status.className='status'; status.style.display='block'; status.textContent='Salvando configuração...'; const form=document.getElementById('cameraForm'); const data=new URLSearchParams(new FormData(form)); data.set('action','save'); data.set('camera_name',document.querySelector('[name=camera_name]').value.trim()); data.set('source',source.value); fetch('/',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body:data.toString()}).then(async response=>{ const message=await response.text(); if(!response.ok) throw new Error(message.replace(/<[^>]*>/g,'').trim()||'Falha no servidor.'); status.className='status success'; status.textContent='Configuração salva com sucesso.'; document.getElementById('cameraId').value=data.get('camera_id')||''; setTimeout(()=>location.reload(),500); }).catch(error=>{ status.className='status error'; status.textContent=error.message||'Não foi possível salvar a configuração.'; }).finally(()=>{ button.disabled=false; }); return false; }
 setMonitoringView(false);
 </script></div>""")
-        page = page.replace("</script></div>", "syncSource=function(){ if(sourceType.value==='webcam') source.value=document.getElementById('webcamDevices').value; else if(sourceType.value==='ip'){ const built=buildRtsp(); if(built) source.value=built; } else if(sourceType.value==='onvif' && source.value) source.value=addRtspCredentials(source.value); }; const _testConnection=testConnection; testConnection=function(){ syncSource(); return _testConnection(); };\n</script></div>")
+        page = page.replace("</script></div>", "const _testConnection=testConnection; testConnection=function(){ syncSource(); return _testConnection(); };\n</script></div>")
         # O status de conexão deve ficar associado ao nome da câmera, logo abaixo
         # do campo, sem depender de reordenação via JavaScript no navegador.
         # A preview can only run after a successful test or while editing an
         # existing camera. This also cancels retry timers when the user leaves
-        # the form, so a stale webcam source can never reopen in the background.
+        # the form, so a stale source can never reopen in the background.
         page = page.replace("</script></div>", """const _vigilSetMonitoringView=setMonitoringView;
 window.__vigilPreviewAllowed=false;
 setMonitoringView=function(visible){ window.__vigilPreviewAllowed=Boolean(visible); const coordinatesPanel=document.getElementById('coordinatesPanel'); if(coordinatesPanel) coordinatesPanel.style.display=visible?'grid':'none'; if(!visible){ clearInterval(window.previewPollTimer); clearTimeout(window.previewRetryTimer); img.onload=null; img.onerror=null; img.removeAttribute('src'); } const result=_vigilSetMonitoringView(visible); if(visible){ const analysis=document.getElementById('analysisSettings'), recording=document.getElementById('recordingSettings'); if(analysis) analysis.style.display='grid'; if(recording) recording.style.display='grid'; } return result; };
@@ -470,7 +450,12 @@ loadPreview=function(){ if(!window.__vigilPreviewAllowed || previewSection.style
 const _vigilSwitchSection=switchSection;
 switchSection=function(){ _vigilSwitchSection(); const section=document.getElementById('sectionSelect').value; if(section!=='register' || !document.getElementById('cameraId').value) setMonitoringView(false); };
 const _vigilOpenCamera=openCamera;
-openCamera=function(index){ _vigilOpenCamera(index); setMonitoringView(true); loadPreview(); };
+function updateClipSplit(){ const input=document.getElementById('evidenceClipSeconds'), seconds=Number(input.value), hint=document.getElementById('clipSplitHint'); hint.textContent=Number.isInteger(seconds)&&seconds>=2&&seconds<=60?'O clipe terá '+seconds/2+' s antes e '+seconds/2+' s depois da saída observada.':'Informe uma duração inteira entre 2 e 60 segundos.'; }
+document.getElementById('evidenceClipSeconds').addEventListener('input',updateClipSplit);
+openCamera=function(index){ _vigilOpenCamera(index); document.getElementById('evidenceClipSeconds').value=registeredCameras[index]?.evidence_clip_seconds??defaultEvidenceClip; updateClipSplit(); setMonitoringView(true); loadPreview(); };
+const _vigilResetNewCamera=resetNewCamera;
+resetNewCamera=function(){ _vigilResetNewCamera(); document.getElementById('evidenceClipSeconds').value=defaultEvidenceClip; updateClipSplit(); };
+updateClipSplit();
 setMonitoringView(false);
 </script></div>""")
         page = page.replace(
@@ -482,7 +467,6 @@ setMonitoringView(false);
 .field-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .field-heading label{margin:0}
 .compact-button{padding:8px 12px;font-size:13px;white-space:nowrap}
-#webcamDevices{margin-top:0}
 #cameraForm{gap:18px}
 #cameraForm>h2{margin:12px 0 4px!important}
 #cameraForm>label{margin-top:0}
@@ -518,9 +502,6 @@ setMonitoringView(false);
 .camera-card:hover{border-color:#b7c8f7!important;background:#f3f6ff!important}
 @media(max-width:650px){.field-heading{align-items:flex-start;flex-direction:column}.compact-button{width:100%}.zone-fields,.coordinate-grid,.recording-grid{grid-template-columns:1fr}.panel-heading{flex-direction:column;gap:8px}.zone-actions{align-items:stretch;flex-direction:column}.zone-actions button{width:100%}}
 </style>""")
-        page = page.replace("Nenhuma webcam dispon?vel", "Nenhuma webcam disponível")
-        page = page.replace("Nenhuma webcam real dispon?vel para cadastro.", "Nenhuma webcam real disponível para cadastro.")
-        page = page.replace("N?o foi poss?vel detectar webcams.", "Não foi possível detectar webcams.")
         page = page.replace(
             "A c\ufffdmera s\ufffd \ufffd acessada ao detectar dispositivos ou testar a conex\ufffdo.",
             "A c&acirc;mera s&oacute; &eacute; acessada ao detectar dispositivos ou testar a conex&atilde;o.",
@@ -529,58 +510,110 @@ setMonitoringView(false);
             "A c\u00e2mera s\u00f3 \u00e9 acessada ao detectar dispositivos ou testar a conex\u00e3o.",
             "A c&acirc;mera s&oacute; &eacute; acessada ao detectar dispositivos ou testar a conex&atilde;o.",
         )
+        page = page.replace(
+            "<label>Seção</label>",
+            "<a href='/cases' style='display:inline-flex;margin:12px 0;padding:9px 14px;"
+            "border-radius:8px;background:#eef2ff;color:#3154bd;text-decoration:none;font-weight:700'>"
+            "Revisar ocorrências</a><label>Seção</label>",
+            1,
+        )
+        # Credentials must never appear in browser request URLs.
+        page = page.replace(
+            "fetch('/test?type='+encodeURIComponent(type)+'&source='+encodeURIComponent(source.value)+'&name='+encodeURIComponent(document.querySelector('[name=camera_name]').value))",
+            "fetch('/test',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({type:type,source:source.value,name:document.querySelector('[name=camera_name]').value}).toString()})",
+        )
+        page = page.replace(
+            "'/stream?source='+encodeURIComponent(source.value)+'&token='+encodeURIComponent(window.previewToken||'')",
+            "'/stream?camera_id='+encodeURIComponent(document.getElementById('cameraId').value)+'&token='+encodeURIComponent(window.previewToken||'')",
+        )
+        page = page.replace("data.set('source',source.value); fetch('/'", "data.set('source',source.value); data.set('source_type',sourceType.value); data.set('rtmp_key',document.getElementById('rtmpKey').value); fetch('/'")
+        rtmp_script = RTMP_UI_SCRIPT.read_text(encoding="utf-8")
+        page = page.replace("</main>", f"<script>{rtmp_script}</script></main>")
+        telegram = (config.get("pilot") or {}).get("telegram") or {}
+        telegram_chat = str(telegram.get("chat_id") or "")
+        telegram_title = str(telegram.get("chat_title") or "")
+        telegram_enabled = bool(telegram.get("enabled") and telegram_chat)
+        telegram_status = (
+            f"Grupo vinculado: <strong>{escape(telegram_title or telegram_chat)}</strong>"
+            if telegram_enabled else "Nenhum grupo vinculado. Os alertas estão desativados."
+        )
+        token_status = (
+            "Token do bot disponível nesta instalação."
+            if TELEGRAM_PAIRING.token() else
+            f"Token ausente. Defina {TOKEN_ENV} e reinicie o VIGIL.AI antes de vincular."
+        )
+        telegram_panel = f"""<section id='telegramSection' style='display:none'>
+<hr><h2>Alertas pelo Telegram</h2>
+<p class='hint'>Esta instalação atende um cliente. Crie um grupo privado somente para esse cliente e adicione o bot. O Telegram usa o identificador do grupo; não é necessário informar o telefone de ninguém.</p>
+<div style='padding:16px;border:1px solid #dbe4f0;border-radius:12px;background:#f8fafc;display:grid;gap:12px'>
+<p style='margin:0'>{telegram_status}</p><p class='hint' style='margin:0'>{escape(token_status)}</p>
+<ol style='margin:0;padding-left:20px'><li>Crie um bot próprio para esta instalação no BotFather e configure o token no ambiente.</li><li>Crie o grupo privado do cliente e adicione o bot.</li><li>Gere o código abaixo, envie o comando no grupo e clique em Verificar grupo.</li><li>Envie uma mensagem de teste para confirmar o destino.</li></ol>
+<div class='actions'><button type='button' class='secondary' onclick='telegramStart()'>Gerar código de vínculo</button><button type='button' class='secondary' onclick='telegramCheck()'>Verificar grupo</button></div>
+<div id='telegramPairDetails' style='display:none'><p id='telegramBotName' class='hint'></p><label>Comando para enviar no grupo<input id='telegramCommand' readonly autocomplete='off'></label><p class='hint'>O código vence em 5 minutos e vale uma vez. Não compartilhe fora do grupo.</p></div>
+<div class='actions'><button type='button' class='secondary' onclick='telegramTest()'{' disabled' if not telegram_enabled else ''}>Enviar mensagem de teste</button><button type='button' class='danger-outline' onclick='telegramDisconnect()'{' disabled' if not telegram_enabled else ''}>Desvincular grupo</button></div>
+<p id='telegramMessage' class='status' role='status' aria-live='polite'></p></div></section>"""
+        page = page.replace("<option value='registered'>Câmeras cadastradas</option>",
+                            "<option value='registered'>Câmeras cadastradas</option><option value='telegram'>Telegram</option>", 1)
+        telegram_script = (ROOT / "ui" / "telegram_setup.js") if not getattr(sys, "frozen", False) else (Path(sys._MEIPASS) / "ui" / "telegram_setup.js")
+        page = page.replace("</main>", telegram_panel + "<script>" + telegram_script.read_text(encoding="utf-8") + "</script></main>")
+        page = page.replace(
+            "</main>",
+            "<style>" + CONFIGURATOR_UI_CSS.read_text(encoding="utf-8") + "</style>"
+            "<script>" + CONFIGURATOR_UI_SCRIPT.read_text(encoding="utf-8") + "</script></main>",
+        )
         self._respond(page)
 
     def _stream(self, query_string):
         query = parse_qs(query_string)
-        source = query.get("source", [""])[0]
-        if not source:
-            return self._respond("Fonte não informada.", 400, "text/plain; charset=utf-8")
         cameras = load_config().get("capture", {}).get("cameras", []) or []
-        camera = next((item for item in cameras if str(item.get("source")) == source), None)
+        camera_id = query.get("camera_id", [""])[0]
+        camera = next((item for item in cameras if str(item.get("id")) == camera_id), None) if camera_id else None
         token = query.get("token", [""])[0]
-        if camera is None and not preview_is_authorized(source, token):
+        authorized = PREVIEW_AUTHORIZATIONS.get(token) if token else None
+        source = str(camera.get("source")) if camera else (authorized[0] if authorized and authorized[1] > time.monotonic() else "")
+        if source.isdigit():
+            return self._respond("Fonte não suportada. Cadastre uma câmera RTSP ou RTMP.", 410, "text/plain; charset=utf-8")
+        if not source:
             # A preview must come from a saved camera or from a successful test.
             return self._respond("Preview nao autorizada para esta fonte.", 403, "text/plain; charset=utf-8")
         status = runtime_status()
-        if status.get("running"):
-            if camera:
-                display_open = bool(status.get("display_open")) and status.get("display_camera") == camera.get("name")
-                if display_open:
-                    # A câmera está sendo exibida pela janela principal. Não abrimos
-                    # uma segunda captura: mostramos o estado de uso sobre fundo escuro.
+        if status.get("running") and camera and camera.get("name") in status.get("cameras", []):
+            display_open = bool(status.get("display_open")) and status.get("display_camera") == camera.get("name")
+            if display_open:
+                # A câmera está sendo exibida pela janela principal. Não abrimos
+                # uma segunda captura: mostramos o estado de uso sobre fundo escuro.
+                frame = np.zeros((360, 640, 3), dtype=np.uint8)
+            else:
+                # O núcleo publica o último quadro para a configuração. O desfoque
+                # deixa claro que é apenas uma referência, sem competir com a captura.
+                frame = cv2.imread(str(runtime_preview_path(camera.get("name"))))
+                if frame is None:
                     frame = np.zeros((360, 640, 3), dtype=np.uint8)
                 else:
-                    # O núcleo publica o último quadro para a configuração. O desfoque
-                    # deixa claro que é apenas uma referência, sem competir com a captura.
-                    frame = cv2.imread(str(runtime_preview_path(camera.get("name"))))
-                    if frame is None:
-                        frame = np.zeros((360, 640, 3), dtype=np.uint8)
-                    else:
-                        frame = cv2.GaussianBlur(frame, (31, 31), 0)
-                message = "Câmera/NVR sendo utilizada"
-                text_size = cv2.getTextSize(message, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)[0]
-                text_x = max(12, (frame.shape[1] - text_size[0]) // 2)
-                text_y = max(32, (frame.shape[0] + text_size[1]) // 2)
-                cv2.putText(frame, message, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (235, 235, 235), 2, cv2.LINE_AA)
-                ok, encoded = cv2.imencode(".jpg", frame)
-                if ok:
-                    data = encoded.tobytes()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
-                    return
+                    frame = cv2.GaussianBlur(frame, (31, 31), 0)
+            message = "Câmera/NVR sendo utilizada"
+            text_size = cv2.getTextSize(message, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)[0]
+            text_x = max(12, (frame.shape[1] - text_size[0]) // 2)
+            text_y = max(32, (frame.shape[0] + text_size[1]) // 2)
+            cv2.putText(frame, message, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (235, 235, 235), 2, cv2.LINE_AA)
+            ok, encoded = cv2.imencode(".jpg", frame)
+            if ok:
+                data = encoded.tobytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
         cap = None
         try:
             cap, first_frame, _backend = open_source(source)
         except SourceFailure as error:
-            LOGGER.warning("Stream rejeitado para %r: %s (%s)", source, error.public_message(), error.detail)
+            LOGGER.warning("Stream rejeitado: codigo=%s", error.code)
             return self._respond(f"{error.public_message()} Consulte o log do processo para detalhes.", 502, "text/plain; charset=utf-8")
         except Exception:
-            LOGGER.exception("Erro inesperado ao abrir stream da fonte %r", source)
+            LOGGER.exception("Erro inesperado ao abrir stream da fonte")
             return self._respond("[STREAM_ERROR] O stream falhou. Consulte o log do processo para detalhes.", 502, "text/plain; charset=utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -601,19 +634,133 @@ setMonitoringView(false);
                 try:
                     ok, frame = cap.read()
                 except cv2.error:
-                    LOGGER.exception("OpenCV falhou durante stream da fonte %r", source)
+                    LOGGER.exception("OpenCV falhou durante stream da fonte")
                     break
                 except Exception:
-                    LOGGER.exception("Erro inesperado durante stream da fonte %r", source)
+                    LOGGER.exception("Erro inesperado durante stream da fonte")
                     break
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
-            LOGGER.info("Cliente encerrou o stream da fonte %r", source)
+            LOGGER.debug("Cliente encerrou o stream da fonte")
         except Exception:
-            LOGGER.exception("Erro escrevendo stream da fonte %r", source)
+            LOGGER.exception("Erro escrevendo stream da fonte")
         finally:
             safe_release(cap, source, "stream")
 
     def do_POST(self):
+        route = urlsplit(self.path).path
+        if route.startswith("/telegram/"):
+            origin = self.headers.get("Origin", "")
+            if origin and (urlsplit(origin).scheme != "http" or
+                           urlsplit(origin).netloc != self.headers.get("Host", "")):
+                return self._json({"error": "Origem da solicitação não autorizada."}, 403)
+            if int(self.headers.get("Content-Length", 0)) > 0:
+                return self._json({"error": "Esta ação não aceita dados adicionais."}, 400)
+            try:
+                if route == "/telegram/pair":
+                    return self._json(TELEGRAM_PAIRING.start())
+                if route == "/telegram/check":
+                    group = TELEGRAM_PAIRING.check()
+                    if group is None:
+                        return self._json({"status": "waiting"})
+                    TELEGRAM_PAIRING.request("sendMessage", {
+                        "chat_id": group["chat_id"],
+                        "text": "VIGIL.AI: grupo vinculado. Esta instalação enviará aqui alertas e clipes de possíveis ocorrências para revisão.",
+                    })
+                    config = load_config()
+                    telegram = config.setdefault("pilot", {}).setdefault("telegram", {})
+                    telegram.update({"enabled": True, "chat_id": group["chat_id"],
+                                     "chat_title": group["title"], "token_env": TOKEN_ENV})
+                    save_config(config)
+                    return self._json({"status": "linked", "title": group["title"]})
+                if route == "/telegram/test":
+                    telegram = (load_config().get("pilot") or {}).get("telegram") or {}
+                    if not telegram.get("enabled") or not telegram.get("chat_id"):
+                        return self._json({"error": "Vincule um grupo antes de testar."}, 400)
+                    TELEGRAM_PAIRING.request("sendMessage", {
+                        "chat_id": telegram["chat_id"],
+                        "text": "VIGIL.AI: mensagem de teste. Este grupo receberá os alertas desta instalação.",
+                    })
+                    return self._json({"status": "sent"})
+                if route == "/telegram/disconnect":
+                    config = load_config()
+                    telegram = config.setdefault("pilot", {}).setdefault("telegram", {})
+                    telegram.update({"enabled": False, "chat_id": "", "chat_title": ""})
+                    save_config(config)
+                    return self._json({"status": "disconnected"})
+            except TelegramPairingError as error:
+                LOGGER.warning("Ação de vínculo Telegram falhou: %s", error)
+                return self._json({"error": str(error)}, 400)
+            except OSError:
+                LOGGER.exception("Falha ao salvar vínculo Telegram")
+                return self._json({"error": "Não foi possível salvar o vínculo Telegram."}, 500)
+            return self._json({"error": "Ação Telegram desconhecida."}, 404)
+        if route in {"/rtmp/enroll", "/rtmp/status", "/rtmp/cancel"}:
+            length = int(self.headers.get("Content-Length", 0))
+            if length < 0 or length > 2048:
+                return self._respond("Dados RTMP inválidos.", 400, "text/plain; charset=utf-8")
+            values = {key: items[0] for key, items in parse_qs(self.rfile.read(length).decode("utf-8")).items()}
+            if route == "/rtmp/enroll":
+                if not values.get("name", "").strip():
+                    return self._json({"error": "Informe o nome da câmera para gerar o endereço RTMP."}, 400)
+                try:
+                    key = RTMP_MANAGER.reserve()
+                except (OSError, ValueError) as error:
+                    LOGGER.exception("Falha ao reservar canal RTMP")
+                    return self._json({"error": str(error)}, 503)
+                return self._json({"key": key, "source": read_url(key), "port": 1935})
+            key = values.get("key", "")
+            if not RTMP_MANAGER.pending(key):
+                return self._json({"error": "Canal RTMP expirado. Gere outro endereço."}, 404)
+            if route == "/rtmp/cancel":
+                RTMP_MANAGER.cancel(key)
+                return self._json({"status": "cancelled"})
+            if RTMP_MANAGER.error:
+                return self._json({"error": RTMP_MANAGER.error}, 503)
+            if not RTMP_MANAGER.stream_published(key):
+                return self._json({"status": "waiting", "message": "Aguardando transmissão da câmera..."})
+            source = read_url(key)
+            cap = None
+            try:
+                cap, frame, _backend = open_source(source, network_open_timeout_seconds=3,
+                                                   network_read_timeout_seconds=3)
+                height, width = frame.shape[:2]
+            except SourceFailure as error:
+                LOGGER.warning("Canal RTMP publicou, mas não entregou quadro: %s", error.public_message())
+                return self._json({"status": "waiting", "message": "Transmissão detectada; aguardando imagem válida."})
+            finally:
+                safe_release(cap, source, "teste RTMP")
+            RTMP_MANAGER.mark_verified(key)
+            return self._json({"status": "ready", "message": f"Vídeo recebido: {width}x{height}.",
+                               "preview_token": issue_preview_authorization(source)})
+        if urlsplit(self.path).path == "/test":
+            length = int(self.headers.get("Content-Length", 0))
+            if length < 1 or length > 8192:
+                return self._respond("Dados da fonte inválidos.", 400, "text/plain; charset=utf-8")
+            self._post_values = parse_qs(self.rfile.read(length).decode("utf-8"))
+            try:
+                return self.do_GET()
+            finally:
+                del self._post_values
+        if urlsplit(self.path).path == "/cases/review":
+            length = min(int(self.headers.get("Content-Length", 0)), 4096)
+            values = {key: items[0] for key, items in parse_qs(self.rfile.read(length).decode("utf-8")).items()}
+            try:
+                review_case(
+                    case_directory(load_config(), ROOT),
+                    values.get("case_id", ""),
+                    values.get("decision", ""),
+                    values.get("note", ""),
+                )
+                LOGGER.info("Caso %s revisado manualmente: %s",
+                            values.get("case_id", ""), values.get("decision", ""))
+            except (ValueError, OSError, json.JSONDecodeError) as error:
+                LOGGER.warning("Revisão de caso rejeitada: %s", error)
+                return self._respond(escape(str(error)), 400, "text/plain; charset=utf-8")
+            self.send_response(303)
+            self.send_header("Location", "/cases")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if urlsplit(self.path).path == "/monitor/open":
             length = int(self.headers.get("Content-Length", 0))
             values = {key: items[0] for key, items in parse_qs(self.rfile.read(length).decode()).items()}
@@ -640,6 +787,7 @@ setMonitoringView(false);
             camera_id = values.get("camera_id", "").strip()
             cameras = config.setdefault("capture", {}).setdefault("cameras", [])
             original_count = len(cameras)
+            removed_camera = next((camera for camera in cameras if camera.get("id") == camera_id), None)
             cameras[:] = [camera for camera in cameras if camera.get("id") != camera_id]
             if len(cameras) == original_count:
                 return self._respond("Câmera não encontrada.", 404, "text/plain; charset=utf-8")
@@ -652,16 +800,37 @@ setMonitoringView(false);
             except Exception:
                 LOGGER.exception("Falha ao salvar a configuração após excluir uma câmera")
                 return self._respond("[CONFIG_SAVE_ERROR] Não foi possível salvar a exclusão. Consulte o log do configurador.", 500, "text/plain; charset=utf-8")
+            LOGGER.info("Câmera excluída: id=%s nome=%s", camera_id,
+                        removed_camera.get("name", "") if removed_camera else "")
+            try:
+                RTMP_MANAGER.refresh()
+            except Exception:
+                LOGGER.exception("Câmera excluída, mas o receptor RTMP ainda não atualizou os canais")
             return self._respond("Câmera excluída.", 200, "text/plain; charset=utf-8")
         source = values.get("source", "").strip()
-        if not source:
-            source = values.get("webcam_source", "").strip()
-        if not source:
-            current_config = load_config()
-            source = str(current_config.get("capture", {}).get("source", "")).strip()
-        if not source:
-            return self._respond("<h1>Informe uma fonte de vídeo.</h1>", 400)
+        source_type = values.get("source_type", "").strip()
+        rtmp_key = values.get("rtmp_key", "").strip()
         requested_id = values.get("camera_id", "").strip()
+        existing_camera = next((camera for camera in load_config().get("capture", {}).get("cameras", []) or []
+                                if camera.get("id") == requested_id), None)
+        if source_type == "rtmp_push":
+            if not valid_key(rtmp_key) or source != read_url(rtmp_key):
+                return self._respond("Canal RTMP inválido.", 400, "text/plain; charset=utf-8")
+            same_saved_channel = bool(existing_camera and existing_camera.get("source_type") == "rtmp_push"
+                                      and existing_camera.get("rtmp_key") == rtmp_key
+                                      and existing_camera.get("source") == source)
+            if not same_saved_channel and not RTMP_MANAGER.verified(rtmp_key):
+                return self._respond("Aguarde o vídeo da câmera antes de salvar.", 409, "text/plain; charset=utf-8")
+        if not source:
+            return self._respond("Informe uma fonte de vídeo.", 400, "text/plain; charset=utf-8")
+        if source_type not in {"ip", "rtmp", "rtmp_push"} or source.isdigit():
+            return self._respond("Somente fontes RTSP e RTMP são aceitas.", 400, "text/plain; charset=utf-8")
+        if source_type == "ip" and not source.lower().startswith(("rtsp://", "rtsps://")):
+            return self._respond("Informe uma URL RTSP ou RTSPS válida.", 400, "text/plain; charset=utf-8")
+        if source_type in {"rtmp", "rtmp_push"} and not valid_rtmp_url(source):
+            return self._respond("Informe uma URL RTMP ou RTMPS válida.", 400, "text/plain; charset=utf-8")
+        if source.lower().startswith(("rtmp://", "rtmps://")) and not valid_rtmp_url(source):
+            return self._respond("Informe uma URL RTMP ou RTMPS com servidor e caminho do stream.", 400, "text/plain; charset=utf-8")
         busy_cameras = load_config().get("capture", {}).get("cameras", []) or []
         if any(
             str(camera.get("source")) == source
@@ -674,7 +843,7 @@ setMonitoringView(false);
             message = f"Conexão funcionando: {width}x{height}." if opened else "Não foi possível abrir essa fonte."
             return self._respond(f"<h1>{escape(message)}</h1><p><a href='/'>Voltar</a></p>")
         config = load_config()
-        normalized_source = int(source) if source.isdigit() else source
+        normalized_source = source
         def parse_number(value, default):
             try:
                 return float(str(value).strip().replace(",", "."))
@@ -727,6 +896,18 @@ setMonitoringView(false);
         cameras = capture.setdefault("cameras", [])
         camera_id = values.get("camera_id", "").strip() or camera_name.lower().replace(" ", "_")
         previous = next((camera for camera in cameras if camera.get("id") == camera_id), None)
+        clip_raw = values.get("evidence_clip_seconds")
+        if clip_raw is None or not str(clip_raw).strip():
+            clip_raw = (previous or {}).get("evidence_clip_seconds",
+                                               config.get("pilot", {}).get("evidence_clip_seconds", 30))
+        try:
+            clip_seconds = int(clip_raw)
+        except (TypeError, ValueError):
+            return self._respond("Informe uma duração inteira entre 2 e 60 segundos para o clipe.", 400,
+                                 "text/plain; charset=utf-8")
+        if not 2 <= clip_seconds <= 60:
+            return self._respond("O clipe deve ter entre 2 e 60 segundos.", 400,
+                                 "text/plain; charset=utf-8")
         enabled = previous.get("enabled", True) if previous else True
         entry = {
             "id": camera_id,
@@ -735,8 +916,12 @@ setMonitoringView(false);
             "zone": zone,
             "zones": normalized_zones,
             "detection": {"classes": detection_classes},
+            "evidence_clip_seconds": clip_seconds,
             "enabled": enabled,
         }
+        if source_type == "rtmp_push":
+            entry["source_type"] = "rtmp_push"
+            entry["rtmp_key"] = rtmp_key
         cameras[:] = [camera for camera in cameras if camera.get("id") != camera_id and camera.get("name") != camera_name]
         cameras.append(entry)
         config.setdefault("events", {})["restricted_zone"] = zone
@@ -747,7 +932,99 @@ setMonitoringView(false);
         except Exception:
             LOGGER.exception("Falha ao salvar a configuração da câmera %s", camera_name)
             return self._respond("[CONFIG_SAVE_ERROR] Não foi possível salvar a configuração. Consulte o log do configurador.", 500, "text/plain; charset=utf-8")
+        LOGGER.info("Câmera %s: id=%s nome=%s tipo=%s áreas=%d",
+                    "atualizada" if previous else "cadastrada", camera_id, camera_name,
+                    source_type, len(normalized_zones))
+        try:
+            if source_type == "rtmp_push":
+                RTMP_MANAGER.commit(rtmp_key)
+            else:
+                RTMP_MANAGER.refresh()
+        except Exception:
+            LOGGER.exception("Câmera salva, mas o receptor RTMP ainda não atualizou os canais")
         self._respond("<h1>Configuração salva.</h1><p>O programa principal aplicará a alteração automaticamente.</p><p><a href='/'>Voltar</a></p>")
+
+    def _show_cases(self):
+        try:
+            cases = list_cases(case_directory(load_config(), ROOT))
+        except (OSError, ValueError, TypeError):
+            LOGGER.exception("Falha ao listar casos")
+            return self._respond("Não foi possível consultar as ocorrências.", 500, "text/plain; charset=utf-8")
+        cards = []
+        status_labels = {"recording": "Gravando clipe", "ready": "Clipe pronto", "processing": "Montando clipe", "failed": "Falha ao montar clipe", "no_video": "Sem vídeo"}
+        decision_labels = {"possible_theft": "Possível furto", "false_alarm": "Alarme falso", "uncertain": "Inconclusivo"}
+        for case in cases:
+            case_id = escape(case["case_id"])
+            timestamp = datetime.fromtimestamp(float(case.get("ended_at", 0))).strftime("%d/%m/%Y %H:%M:%S")
+            reasons = ", ".join(sorted({reason for item in case.get("items", []) for reason in item.get("reasons", [])}))
+            reason_labels = {"caixa_nao_observado": "caixa não observado", "tempo_no_caixa_curto": "tempo de caixa curto", "possivel_ocultacao": "possível ocultação"}
+            readable_reasons = ", ".join(reason_labels.get(reason, reason) for reason in reasons.split(", ") if reason)
+            video = ""
+            if case.get("video_status") == "ready":
+                video = f"<a class='download' href='/cases/download?id={quote(case_id)}'>Baixar clipe da ocorrência</a>"
+            review = case.get("review") or {}
+            review_label = decision_labels.get(review.get("decision"), "Aguardando revisão")
+            missing_count = len(case.get("evidence_missing_events") or [])
+            shortened_count = sum(bool(window.get("truncated_before") or window.get("truncated_after"))
+                                  for window in case.get("evidence_windows", []))
+            coverage_notice = (
+                f"<p><b>Imagem incompleta:</b> {missing_count} momento(s) omitido(s) e "
+                f"{shortened_count} trecho(s) encurtado(s) por falta de gravação.</p>"
+                if missing_count or shortened_count else ""
+            )
+            cards.append(
+                f"<article><div class='head'><strong>{case_id}</strong><span>{escape(timestamp)}</span></div>"
+                f"<p>Revisão: <b>{escape(review_label)}</b> · {escape(status_labels.get(case.get('video_status'), 'Sem estado'))}</p>"
+                f"<p>Indícios: {escape(readable_reasons or 'ver metadados')} · {len(case.get('participants', []))} pessoa(s) associada(s)</p>"
+                f"<p>Associação entre câmeras: {'incerta' if case.get('identity_uncertain') else 'provisória'}. "
+                "A imagem não confirma pagamento nem furto.</p>"
+                f"{coverage_notice}"
+                f"{video}"
+                f"<form method='post' action='/cases/review'><input type='hidden' name='case_id' value='{case_id}'>"
+                "<label>Classificação humana <select name='decision' required>"
+                "<option value=''>Selecione</option><option value='possible_theft'>Possível furto</option>"
+                "<option value='false_alarm'>Alarme falso</option><option value='uncertain'>Inconclusivo</option></select></label>"
+                f"<label>Observação <textarea name='note' maxlength='1000' rows='2'>{escape(review.get('note', ''))}</textarea></label>"
+                "<button type='submit'>Salvar revisão</button></form></article>"
+            )
+        content = "".join(cards) or "<p>Nenhuma ocorrência para revisar.</p>"
+        page = (
+            "<!doctype html><html lang='pt-BR'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Ocorrências · VIGIL.AI</title><link rel='icon' type='image/svg+xml' href='/favicon.svg'><style>body{font:15px system-ui;margin:0;background:#f3f6fc;color:#101828}"
+            "main{max-width:900px;margin:32px auto;padding:28px;background:white;border-radius:16px}"
+            "h1{margin:12px 0}a{color:#3154bd}article{border:1px solid #d9e2f1;border-radius:12px;padding:18px;margin:16px 0}"
+            ".head{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.download,button{display:inline-block;background:#4169e1;color:white;"
+            "border:0;border-radius:8px;padding:10px 14px;text-decoration:none;cursor:pointer;font-weight:600}form{display:grid;gap:12px;margin-top:16px}"
+            "label{display:grid;gap:6px}select,textarea{box-sizing:border-box;width:100%;padding:10px;border:1px solid #c9d4e6;border-radius:8px;font:inherit}"
+            "button{justify-self:start}@media(max-width:650px){main{margin:0;border-radius:0;padding:18px}}</style>"
+            "<main><a href='/'>← Configuração</a><h1>Ocorrências para revisão</h1>"
+            "<p>As regras geram hipóteses. O clipe mostra o intervalo ao redor da saída e pode ter lacunas. Classifique como inconclusivo se não houver imagem suficiente; o sistema não comprova furto ou pagamento.</p>"
+            f"{content}</main></html>"
+        )
+        return self._respond(page)
+
+    def _download_case(self):
+        case_id = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+        try:
+            path = case_path(case_directory(load_config(), ROOT), case_id)
+            metadata = json.loads(path.read_text(encoding="utf-8"))
+            if metadata.get("case_id") != case_id or metadata.get("video_status") != "ready":
+                raise FileNotFoundError(case_id)
+            video = path.with_name("evidencia.mp4")
+            size = video.stat().st_size
+        except (ValueError, OSError, json.JSONDecodeError):
+            return self._respond("Evidência indisponível.", 404, "text/plain; charset=utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Disposition", f'attachment; filename="{case_id}-evidencia.mp4"')
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        try:
+            with video.open("rb") as stream:
+                while block := stream.read(1024 * 1024):
+                    self.wfile.write(block)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
 
     def _respond(self, body, status=200, content_type="text/html; charset=utf-8", headers=None):
         data = body.encode("utf-8")
@@ -765,10 +1042,11 @@ setMonitoringView(false);
             # O navegador pode cancelar uma prévia ao atualizar a imagem.
             pass
 
-    def _json(self, value):
+    def _json(self, value, status=200):
         data = json.dumps(value, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -778,9 +1056,19 @@ setMonitoringView(false);
 
 
 if __name__ == "__main__":
+    try:
+        RTMP_MANAGER.refresh()
+    except Exception:
+        LOGGER.exception("Falha ao preparar canais RTMP salvos; o supervisor tentará novamente")
+    RTMP_MANAGER.start()
     server = ThreadingHTTPServer(("127.0.0.1", 8765), SetupHandler)
+    LOGGER.info("Configurador iniciado em http://127.0.0.1:8765")
     print("Painel disponível em http://127.0.0.1:8765")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        pass
+    finally:
         server.server_close()
+        RTMP_MANAGER.close()
+        LOGGER.info("Configurador finalizado")
