@@ -1,5 +1,10 @@
 from dataclasses import dataclass
+
+import numpy as np
 from ultralytics import YOLO
+from ultralytics.engine.results import Boxes
+from ultralytics.trackers.byte_tracker import BYTETracker
+from ultralytics.utils import IterableSimpleNamespace
 
 
 @dataclass
@@ -26,7 +31,23 @@ class Detector:
         } if isinstance(self.model.names, dict) else {
             class_id: str(name) for class_id, name in enumerate(self.model.names)
         }
+        # Compartilha os pesos do detector, mas isola o estado de cada camera.
+        # Valores padrao do ByteTrack na versao fixada em requirements.txt.
+        # Mantidos aqui para nao depender de um YAML externo no executavel.
+        self._tracker_config = {
+            "track_high_thresh": 0.25,
+            "track_low_thresh": 0.1,
+            "new_track_thresh": 0.25,
+            "track_buffer": 30,
+            "match_thresh": 0.8,
+            "fuse_score": True,
+        }
+        self._trackers = {}
         self.configure_classes(classes)
+
+    def reset_camera(self, camera_id):
+        """Descarta rastros quando uma fonte e removida ou reconectada."""
+        self._trackers.pop(str(camera_id), None)
 
     def configure_classes(self, classes=None):
         """Configura as classes que entram na inferência.
@@ -62,35 +83,38 @@ class Detector:
             raise ValueError("Nenhuma classe configurada existe no modelo de detecção.")
         self.class_ids = sorted(set(selected))
 
-    def detect(self, frame) -> list[Detection]:
-        result = self.model.track(
+    def detect(self, frame, camera_id="default") -> list[Detection]:
+        result = self.model.predict(
             frame,
             conf=self.confidence,
             imgsz=self.imgsz,
             classes=self.class_ids,
-            persist=True,      # mantém os IDs entre frames
             verbose=False,
         )[0]
-
-        if result.boxes is None or len(result.boxes) == 0:
-            return []
-
-        boxes = result.boxes.xyxy.cpu().numpy()
-        confs = result.boxes.conf.cpu().numpy()
-        class_ids = result.boxes.cls.int().cpu().tolist()
-        ids = (
-            result.boxes.id.int().cpu().tolist()
-            if result.boxes.id is not None
-            else [None] * len(boxes)
+        key = str(camera_id)
+        camera_trackers = self._trackers.setdefault(key, {})
+        boxes = result.boxes
+        raw = (
+            boxes.cpu().numpy().data
+            if boxes is not None else np.empty((0, 6), dtype=np.float32)
         )
-
-        return [
-            Detection(
-                track_id=ids[i],
-                box=tuple(boxes[i]),
-                conf=float(confs[i]),
-                label=self.class_names.get(class_ids[i], str(class_ids[i])),
-                class_id=class_ids[i],
-            )
-            for i in range(len(boxes))
-        ]
+        present_classes = {int(value) for value in raw[:, 5]} if len(raw) else set()
+        detections = []
+        # ByteTrack matches by position. Keep one tracker per class so a
+        # passing bottle cannot inherit a person's identity (or vice versa).
+        for class_id in present_classes | set(camera_trackers):
+            if class_id not in camera_trackers:
+                args = IterableSimpleNamespace(**self._tracker_config)
+                camera_trackers[class_id] = BYTETracker(args=args)
+            selected = raw[raw[:, 5] == class_id] if len(raw) else raw
+            class_boxes = Boxes(selected, frame.shape[:2])
+            tracks = camera_trackers[class_id].update(class_boxes, frame)
+            for row in tracks:
+                detections.append(Detection(
+                    track_id=class_id * 1_000_000 + int(row[4]),
+                    box=tuple(float(value) for value in row[:4]),
+                    conf=float(row[5]),
+                    label=self.class_names.get(class_id, str(class_id)),
+                    class_id=class_id,
+                ))
+        return detections

@@ -1,19 +1,36 @@
+import sys
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--capture-worker"]:
+    from capture.worker import main as capture_worker_main
+
+    raise SystemExit(capture_worker_main())
+
 import time
 import json
 import hashlib
-import sys
 import logging
+import shutil
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from capture.capture import Capture
+from capture.health import CameraHealthMonitor
+from capture.redaction import install_log_redaction, redact_text
 from config import load_config
 from detector.detector import Detector
 from events import EventEngine
+from events.exit_watcher import ExitWatcher
+from events.interactions import InteractionExtractor
+from events.visit_rules import VisitCaseEngine
+from integrations.telegram import TelegramNotifier
 from recording import EventRecorder
+from recording.cases import CaseManager
+from recording.continuous import ContinuousRecorder
+from tracking import PersonEmbedder, VisitRegistry
 from ui.renderer import Renderer
+from observability.logging_setup import configure_logging
 
 
 LOGGER = logging.getLogger("vigilai.core")
@@ -22,9 +39,11 @@ if not logging.getLogger().handlers:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
+install_log_redaction()
 
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+configure_logging(BASE_DIR, "core", persist=getattr(sys, "frozen", False))
 CONFIG_FILE = BASE_DIR / "config" / "config.yaml"
 RUNTIME_STATUS_FILE = BASE_DIR / "runtime_status.json"
 DISPLAY_CONTROL_FILE = BASE_DIR / "runtime_display.json"
@@ -50,8 +69,25 @@ last_inference = {}
 last_people = {}
 latest = {}
 last_seen = {}
+last_connection_generations = {}
+last_associations = {}
+visit_registry = None
+tracking_signature = None
+tracking_error = None
+interaction_extractor = None
+visit_case_engine = None
+exit_watcher = None
+continuous_recorders = {}
+case_manager = None
+pilot_signature = None
 last_heartbeat = 0.0
+last_case_flush = 0.0
 last_preview_write = {}
+last_failed_config_mtime = -1
+camera_health = CameraHealthMonitor(
+    BASE_DIR / "state" / "camera_health.json",
+    offline_after_seconds=(config.get("pilot", {}) or {}).get("camera_offline_alert_seconds", 30),
+)
 # A visualização é aberta somente quando o usuário solicita pelo painel.
 # O processamento das câmeras continua ativo mesmo sem janela aberta.
 display_enabled = False
@@ -102,8 +138,8 @@ def write_runtime_status(running):
         if error is not None:
             capture_errors[name] = {
                 "code": getattr(error, "code", type(error).__name__),
-                "message": str(error),
-                "detail": getattr(error, "detail", ""),
+                "message": redact_text(error),
+                "detail": redact_text(getattr(error, "detail", "")),
             }
     payload = {
         "running": running,
@@ -111,13 +147,74 @@ def write_runtime_status(running):
         "cameras": list(captures),
         "errors": capture_errors,
         "capture_states": capture_states,
+        "camera_outages": camera_health.outages,
         "display_open": display_enabled,
         "display_camera": display_camera,
+        "cross_camera_tracking": {
+            "available": visit_registry is not None,
+            "active_visits": len(visit_registry.visits) if visit_registry else 0,
+            "error": tracking_error,
+        },
+        "pilot_cases": {
+            "available": visit_case_engine is not None,
+            "continuous_cameras": list(continuous_recorders),
+            "telegram_deliveries": telegram_delivery_status(),
+            "disk_free_bytes": recording_disk_free(),
+        },
     }
     try:
         RUNTIME_STATUS_FILE.write_text(json.dumps(payload), encoding="utf-8")
     except OSError:
         pass
+
+
+def telegram_delivery_status():
+    try:
+        if case_manager is not None and case_manager.notifier is not None:
+            return case_manager.notifier.status()
+    except Exception:
+        LOGGER.exception("Falha ao consultar fila de notificações")
+        return {"error": "unavailable"}
+    return {}
+
+
+def recording_disk_free():
+    try:
+        output = Path(config.get("recording", {}).get("output_dir", "events/clips"))
+        if not output.is_absolute():
+            output = BASE_DIR / output
+        output.mkdir(parents=True, exist_ok=True)
+        return shutil.disk_usage(output).free
+    except OSError:
+        return None
+
+
+def poll_camera_health():
+    notifier = case_manager.notifier if case_manager is not None else None
+    if notifier is None:
+        return
+    now = time.time()
+    for camera in camera_configs_from(config):
+        name = camera["name"]
+        capture = captures.get(name)
+        if capture is None:
+            continue
+        camera_id = camera.get("id") or name
+        health = capture.status()
+        transition = camera_health.observe(camera_id, health["state"] == "connected", now)
+        if transition is None:
+            continue
+        kind, outage_id, elapsed = transition
+        try:
+            if kind == "offline":
+                notifier.camera_offline(outage_id, name, elapsed)
+                LOGGER.warning("Câmera %s sem imagem há %.0f segundos", name, elapsed)
+            else:
+                notifier.camera_recovered(outage_id, name, elapsed)
+                LOGGER.info("Câmera %s recuperada após %.0f segundos", name, elapsed)
+            camera_health.acknowledge(camera_id, kind, outage_id)
+        except Exception:
+            LOGGER.exception("Falha ao registrar transição de saúde da câmera %s", name)
 
 
 def poll_display_control():
@@ -141,7 +238,17 @@ def camera_configs_from(current_config):
     # O núcleo só pode iniciar fontes explicitamente cadastradas. O campo
     # legado ``capture.source`` não cria uma câmera automaticamente.
     configured = capture_config.get("cameras") or []
-    return [camera for camera in configured if isinstance(camera, dict) and is_enabled(camera)]
+    supported = ("rtsp://", "rtsps://", "rtmp://", "rtmps://")
+    cameras = []
+    for camera in configured:
+        if not isinstance(camera, dict) or not is_enabled(camera):
+            continue
+        source = camera.get("source")
+        if not isinstance(source, str) or not source.lower().startswith(supported):
+            LOGGER.warning("Cadastro %r ignorado: apenas fontes RTSP e RTMP são aceitas", camera.get("name"))
+            continue
+        cameras.append(camera)
+    return cameras
 
 
 def camera_detection_classes(camera, fallback):
@@ -152,6 +259,9 @@ def camera_detection_classes(camera, fallback):
 
 def reload_runtime(new_config):
     global config, inference_interval, display_interval, display_size, camera_timeout
+    global visit_registry, tracking_signature, tracking_error
+    global interaction_extractor, visit_case_engine, exit_watcher
+    global continuous_recorders, case_manager, pilot_signature
 
     new_detector_config = new_config.get("detector", {})
     detector.confidence = float(new_detector_config.get("confidence", detector.confidence))
@@ -159,6 +269,34 @@ def reload_runtime(new_config):
     capture_config = new_config.get("capture", {}) or {}
     connection_config = capture_config.get("connection", {}) or {}
     camera_list = camera_configs_from(new_config)
+    tracking_config = new_config.get("tracking", {}) or {}
+    tracking_path = Path(tracking_config.get("model_path", "models/person-reidentification-retail-0287.xml"))
+    if not tracking_path.is_absolute():
+        tracking_path = BASE_DIR / tracking_path
+    tracking_enabled = bool(camera_list) and tracking_config.get("enabled", True)
+    signature = (
+        tracking_enabled,
+        str(tracking_path),
+        float(tracking_config.get("min_similarity", 0.75)),
+        float(tracking_config.get("min_margin", 0.12)),
+        float(tracking_config.get("max_gap_seconds", 90)),
+    )
+    if signature != tracking_signature:
+        visit_registry = None
+        tracking_error = None
+        if tracking_enabled:
+            try:
+                visit_registry = VisitRegistry(
+                    PersonEmbedder(tracking_path),
+                    min_similarity=signature[2],
+                    min_margin=signature[3],
+                    max_gap_seconds=signature[4],
+                )
+                LOGGER.info("Reidentificação entre câmeras disponível")
+            except Exception as error:
+                tracking_error = str(error)
+                LOGGER.exception("Reidentificação entre câmeras indisponível")
+        tracking_signature = signature
     # O detector executa uma inferência única com a união das classes usadas
     # pelas câmeras; cada EventEngine filtra o próprio perfil depois.
     configured_union = []
@@ -166,32 +304,115 @@ def reload_runtime(new_config):
         for class_name in camera_detection_classes(camera, fallback_classes):
             if class_name not in configured_union:
                 configured_union.append(class_name)
+    pilot_requested = bool(camera_list) and tracking_enabled and (new_config.get("pilot", {}) or {}).get("enabled", True)
+    if pilot_requested:
+        # The pilot's person/item rules need these detections independently of
+        # the classes selected for legacy zone-entry notifications.
+        required = ["person", "backpack", "handbag", "suitcase"]
+        required.extend((new_config.get("pilot", {}) or {}).get("product_classes", ["bottle", "cup", "laptop", "cell phone"]))
+        for class_name in required:
+            if class_name not in configured_union:
+                configured_union.append(class_name)
     detector.configure_classes(configured_union)
 
+    previous_sources = {name: capture.source for name, capture in captures.items()}
     desired = {camera["name"]: camera for camera in camera_list}
     for name in list(captures):
         source_changed = name in desired and str(captures[name].source) != str(desired[name]["source"])
         if name not in desired or source_changed:
             captures[name].release()
+            detector.reset_camera(name)
+            if visit_registry is not None:
+                visit_registry.reset_camera(name)
+            if interaction_extractor is not None:
+                interaction_extractor.reset_camera(name)
+            if exit_watcher is not None:
+                exit_watcher.reset_camera(name)
+            continuous = continuous_recorders.pop(name, None)
+            if continuous is not None:
+                continuous.close()
             captures.pop(name, None)
             engines.pop(name, None)
-            recorders.pop(name, None)
+            recorder = recorders.pop(name, None)
+            if recorder is not None:
+                recorder.close()
             last_frame_ids.pop(name, None)
             last_inference.pop(name, None)
             last_people.pop(name, None)
             latest.pop(name, None)
             last_seen.pop(name, None)
+            last_connection_generations.pop(name, None)
+            last_associations.pop(name, None)
 
     events_config = new_config.get("events", {})
     recording_config = new_config["recording"]
+    pilot_config = new_config.get("pilot", {}) or {}
+    camera_health.offline_after_seconds = max(
+        1.0, float(pilot_config.get("camera_offline_alert_seconds", 30))
+    )
+    camera_health.update_active(camera.get("id") or camera["name"] for camera in camera_list)
+    pilot_enabled = bool(camera_list) and visit_registry is not None and pilot_config.get("enabled", True)
+    recording_root = Path(recording_config["output_dir"])
+    if not recording_root.is_absolute():
+        recording_root = BASE_DIR / recording_root
+    product_classes = tuple(pilot_config.get("product_classes", ["bottle", "cup", "laptop", "cell phone"]))
+    telegram_config = pilot_config.get("telegram", {}) or {}
+    new_pilot_signature = (
+        pilot_enabled,
+        str(recording_root),
+        product_classes,
+        float(pilot_config.get("minimum_checkout_seconds", 15)),
+        float(pilot_config.get("continuous_fps", 5)),
+        float(pilot_config.get("segment_seconds", 10)),
+        float(pilot_config.get("retention_seconds", 900)),
+        float(pilot_config.get("review_fps", 5)),
+        bool(telegram_config.get("enabled", False)),
+        str(telegram_config.get("chat_id", "")),
+        str(telegram_config.get("token_env", "VIGILAI_TELEGRAM_BOT_TOKEN")),
+        tuple(pilot_config.get("buffer_max_size", [960, 540])),
+        int(pilot_config.get("evidence_clip_seconds", 30)),
+    )
+    if new_pilot_signature != pilot_signature:
+        for continuous in continuous_recorders.values():
+            continuous.close()
+        continuous_recorders = {}
+        if case_manager is not None:
+            case_manager.close()
+        interaction_extractor = None
+        visit_case_engine = None
+        exit_watcher = None
+        case_manager = None
+        notifier = None
+        if new_pilot_signature[8]:
+            try:
+                notifier = TelegramNotifier(
+                    new_pilot_signature[9], new_pilot_signature[10],
+                    outbox_path=BASE_DIR / "state" / "telegram-outbox.sqlite3",
+                    config_path=CONFIG_FILE,
+                )
+            except ValueError as error:
+                LOGGER.error("Notificações Telegram desativadas: %s", error)
+        if pilot_enabled:
+            interaction_extractor = InteractionExtractor(product_classes=product_classes)
+            visit_case_engine = VisitCaseEngine(minimum_checkout_seconds=new_pilot_signature[3])
+            exit_watcher = ExitWatcher()
+        if pilot_enabled or notifier is not None:
+            case_manager = CaseManager(
+                recording_root, review_fps=new_pilot_signature[7], notifier=notifier,
+                clip_seconds=new_pilot_signature[12],
+            )
+        pilot_signature = new_pilot_signature
     for name, camera in desired.items():
         if name not in captures:
-            captures[name] = Capture(camera["source"], connection=connection_config)
+            captures[name] = Capture(camera["source"], connection=connection_config,
+                                     camera_name=name)
             last_frame_ids[name] = 0
             last_inference[name] = 0.0
             last_people[name] = []
+            last_associations[name] = {}
+            last_connection_generations[name] = 0
             recorders[name] = EventRecorder(
-                output_dir=f"{recording_config['output_dir']}/{name}",
+                output_dir=str(recording_root / name),
                 fps=recording_config["fps"],
                 before_seconds=recording_config["before_seconds"],
                 after_seconds=recording_config["after_seconds"],
@@ -199,6 +420,14 @@ def reload_runtime(new_config):
             )
         else:
             captures[name].configure_connection(connection_config)
+        if pilot_enabled and name not in continuous_recorders:
+            continuous_recorders[name] = ContinuousRecorder(
+                recording_root, camera.get("id") or name,
+                fps=new_pilot_signature[4],
+                segment_seconds=new_pilot_signature[5],
+                retention_seconds=new_pilot_signature[6],
+                max_size=new_pilot_signature[11],
+            )
         zone = camera.get("zone", events_config.get("restricted_zone", [0, 0, 1, 1]))
         zones = camera.get("zones") or [{
             "id": "main",
@@ -212,6 +441,7 @@ def reload_runtime(new_config):
             events_config.get("cooldown_seconds", 10),
             classes=camera_detection_classes(camera, fallback_classes),
             zones=zones,
+            camera_id=camera.get("id") or name,
         )
 
     performance = new_config.get("performance", {})
@@ -220,19 +450,33 @@ def reload_runtime(new_config):
     display_size = tuple(performance.get("display_size", [640, 360]))
     camera_timeout = float(performance.get("camera_timeout_seconds", 5))
     config = new_config
+    for name in sorted(set(desired) - set(previous_sources)):
+        LOGGER.info("Câmera ativada no núcleo: %s", name)
+    for name in sorted(set(previous_sources) - set(desired)):
+        LOGGER.info("Câmera removida do núcleo: %s", name)
+    for name in sorted(set(desired) & set(previous_sources)):
+        if str(previous_sources[name]) != str(desired[name]["source"]):
+            LOGGER.info("Fonte da câmera atualizada no núcleo: %s", name)
+    LOGGER.info("Configuração aplicada: %d câmera(s) ativa(s)", len(desired))
+    if case_manager is not None and continuous_recorders:
+        case_manager.flush_due(visit_registry.visits if visit_registry is not None else {},
+                               continuous_recorders)
 
 
 reload_runtime(config)
 config_mtime = CONFIG_FILE.stat().st_mtime
 write_runtime_status(True)
+LOGGER.info("Núcleo iniciado: %d câmera(s) configurada(s)", len(captures))
 
 try:
     while True:
         loop_started = time.monotonic()
         poll_display_control()
         if time.monotonic() - last_heartbeat >= 1.0:
+            poll_camera_health()
             write_runtime_status(True)
             last_heartbeat = time.monotonic()
+        current_mtime = None
         try:
             current_mtime = CONFIG_FILE.stat().st_mtime
             if current_mtime != config_mtime:
@@ -240,23 +484,69 @@ try:
                 updated_config = load_config(str(CONFIG_FILE))
                 reload_runtime(updated_config)
                 config_mtime = current_mtime
-        except (OSError, ValueError, TypeError, KeyError):
-            pass
+                last_failed_config_mtime = None
+        except Exception:
+            if current_mtime != last_failed_config_mtime:
+                LOGGER.exception("Configuração alterada não pôde ser aplicada")
+                last_failed_config_mtime = current_mtime
 
         now = time.monotonic()
         panels = []
         for name, capture in list(captures.items()):
             frame_id, frame = capture.read()
             if frame is not None and frame_id != last_frame_ids[name]:
+                generation = capture.status()["connection_generation"]
+                if generation != last_connection_generations[name]:
+                    recorders[name].reset_source()
+                    if name in continuous_recorders:
+                        continuous_recorders[name].close()
+                    detector.reset_camera(name)
+                    if visit_registry is not None:
+                        visit_registry.reset_camera(name)
+                    if interaction_extractor is not None:
+                        interaction_extractor.reset_camera(name)
+                    if exit_watcher is not None:
+                        exit_watcher.reset_camera(name)
+                    engines[name].reset_tracks()
+                    last_people[name] = []
+                    last_associations[name] = {}
+                    last_connection_generations[name] = generation
                 last_frame_ids[name] = frame_id
                 last_seen[name] = now
+                wall_now = time.time()
+                if name in continuous_recorders:
+                    try:
+                        continuous_recorders[name].append(frame, wall_now)
+                    except Exception:
+                        LOGGER.exception("Falha na gravação contínua da câmera %s", name)
                 events = []
                 try:
                     if now - last_inference[name] >= inference_interval:
-                        last_people[name] = detector.detect(frame)
+                        last_people[name] = detector.detect(frame, camera_id=name)
+                        last_associations[name] = (
+                            visit_registry.observe(name, last_people[name], frame, observed_at=wall_now)
+                            if visit_registry is not None else {}
+                        )
                         events = engines[name].process(last_people[name], frame.shape)
+                        if interaction_extractor is not None:
+                            facts = interaction_extractor.process(
+                                name, last_people[name], last_associations[name],
+                                engines[name].zones, frame.shape, wall_now,
+                            )
+                            for fact in facts:
+                                visit_case_engine.observe(fact)
+                            exit_watcher.observe(
+                                name, last_people[name], last_associations[name],
+                                engines[name].zones, frame.shape, wall_now,
+                            )
+                        for event in events:
+                            if event["label"].casefold() == "person":
+                                association = last_associations[name].get(event["track_id"])
+                                if association is not None:
+                                    event["visit_id"] = association.visit_id
+                                    event["association_status"] = association.status
                         last_inference[name] = now
-                    annotated = renderer.draw(frame, last_people[name])
+                    annotated = renderer.draw(frame, last_people[name], last_associations[name])
                     draw_zones(annotated, engines[name].zones)
                     cv2.putText(annotated, name, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
                 except cv2.error:
@@ -281,6 +571,29 @@ try:
                 continue
             if name in latest and now - last_seen.get(name, 0) <= camera_timeout:
                 panels.append(cv2.resize(latest[name], display_size))
+
+        if exit_watcher is not None and visit_registry is not None:
+            connected_cameras = {
+                name for name, capture in captures.items()
+                if capture.status()["state"] == "connected" and now - last_seen.get(name, 0) <= camera_timeout
+            }
+            for exit_fact in exit_watcher.poll(time.time(), visit_registry.visits, connected_cameras):
+                case = visit_case_engine.observe(exit_fact)
+                if case is not None:
+                    try:
+                        exit_camera = next(
+                            (camera for camera in camera_configs_from(config)
+                             if camera["name"] == exit_fact["camera_id"]), None
+                        )
+                        clip_seconds = exit_camera.get("evidence_clip_seconds") if exit_camera else None
+                        case_manager.queue(case, clip_seconds=clip_seconds)
+                    except Exception:
+                        LOGGER.exception("Falha ao enfileirar caso %s", case["case_id"])
+
+        if case_manager is not None and continuous_recorders and now - last_case_flush >= 1.0:
+            case_manager.flush_due(visit_registry.visits if visit_registry is not None else {},
+                                   continuous_recorders)
+            last_case_flush = now
 
         if display_enabled and panels:
             try:
@@ -321,13 +634,21 @@ try:
             except cv2.error:
                 pass
         time.sleep(max(0.001, display_interval - (time.monotonic() - loop_started)))
+except Exception:
+    LOGGER.exception("Núcleo encerrado após falha não tratada")
+    raise
 finally:
     write_runtime_status(False)
     for capture in captures.values():
         capture.release()
     for recorder in recorders.values():
         recorder.close()
+    for recorder in continuous_recorders.values():
+        recorder.close()
+    if case_manager is not None:
+        case_manager.close()
     try:
         cv2.destroyAllWindows()
     except cv2.error:
         LOGGER.exception("Falha ao fechar as janelas do OpenCV")
+    LOGGER.info("Núcleo finalizado")

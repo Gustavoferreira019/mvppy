@@ -1,11 +1,18 @@
 import os
+import json
+import re
+from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 import logging
 
 import cv2
+import numpy as np
 
-from .source import SourceFailure, normalize_source, open_source, safe_release
+from .source import SourceFailure, is_network_source, normalize_source, open_source, safe_release
+from .redaction import redact_text
 
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
@@ -20,7 +27,29 @@ DEFAULT_CONNECTION_POLICY = {
     "reconnect_max_seconds": 30.0,
     "reconnect_stable_seconds": 60.0,
     "webcam_retry_seconds": 10.0,
+    "network_worker_fps": 10.0,
 }
+
+MAX_FRAME_BYTES = 20 * 1024 * 1024
+WORKER_FAILURE_MESSAGES = {
+    "SOURCE_EMPTY": "Nenhuma fonte de vídeo foi informada.",
+    "SOURCE_OPEN_FAILED": "Não foi possível abrir a fonte RTSP/RTMP.",
+    "SOURCE_FRAME_FAILED": "A fonte abriu, mas não entregou imagem.",
+    "SOURCE_READ_FAILED": "A fonte parou de entregar imagem.",
+    "SOURCE_WORKER_ERROR": "O leitor de vídeo terminou com um erro inesperado.",
+}
+
+
+def _read_exact(stream, size):
+    chunks = []
+    remaining = size
+    while remaining:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise EOFError("O leitor de vídeo encerrou o stream")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _positive_number(values, key, default):
@@ -33,8 +62,9 @@ def _positive_number(values, key, default):
 class Capture:
     """Leitura contínua de uma fonte com watchdog e reconexão escalonada."""
 
-    def __init__(self, source, connection=None):
+    def __init__(self, source, connection=None, camera_name=None):
         self.source = source
+        self.camera_name = camera_name or "sem cadastro"
         self.cap = None
         self.frame = None
         self.frame_id = 0
@@ -47,13 +77,19 @@ class Capture:
         self.backend = None
         self.connection_state = "connecting"
         self.connected_at = None
+        self.connection_generation = 0
         self.last_frame_at = None
         self.next_retry_at = None
         self.reconnect_attempt = 0
+        self._worker_process = None
+        self._worker_last_packet_at = None
+        self._worker_had_frame = False
         self._retry_delay = DEFAULT_CONNECTION_POLICY["reconnect_initial_seconds"]
         self.configure_connection(connection)
         self._is_webcam = isinstance(normalize_source(source), int)
-        self._thread = threading.Thread(target=self._reader, daemon=True, name=f"capture-{source}")
+        self._is_network = is_network_source(source)
+        thread_name = "capture-network" if self._is_network else "capture-local"
+        self._thread = threading.Thread(target=self._reader, daemon=True, name=thread_name)
         self._thread.start()
 
     def configure_connection(self, connection=None):
@@ -81,6 +117,9 @@ class Capture:
         self.webcam_retry_seconds = _positive_number(
             values, "webcam_retry_seconds", DEFAULT_CONNECTION_POLICY["webcam_retry_seconds"]
         )
+        self.network_worker_fps = _positive_number(
+            values, "network_worker_fps", DEFAULT_CONNECTION_POLICY["network_worker_fps"]
+        )
         if self.reconnect_attempt == 0:
             self._retry_delay = self.reconnect_initial_seconds
         else:
@@ -92,14 +131,18 @@ class Capture:
 
     def _mark_connected(self, first_frame):
         now = time.monotonic()
+        attempts = self.reconnect_attempt
         with self.lock:
             self.frame = first_frame
             self.frame_id += 1
             self.connection_state = "connected"
             self.connected_at = now
+            self.connection_generation += 1
             self.last_frame_at = now
             self.next_retry_at = None
             self.last_error = None
+        LOGGER.info("camera=%s estado=conectada tentativas_anteriores=%d",
+                    self.camera_name, attempts)
 
     def _reset_backoff_if_stable(self, now):
         if self.connected_at is not None and now - self.connected_at >= self.reconnect_stable_seconds:
@@ -134,16 +177,15 @@ class Capture:
             self.connection_state = "reconnecting"
             self.connected_at = None
             self.next_retry_at = now + delay
-        LOGGER.warning(
-            "Fonte %r indisponível; nova tentativa em %.1f s (tentativa %d): %s",
-            self.source,
-            delay,
-            self.reconnect_attempt,
-            getattr(error, "public_message", lambda: str(error))(),
-        )
+        code = error.code if isinstance(error, SourceFailure) else "CAPTURE_UNEXPECTED_ERROR"
+        LOGGER.warning("camera=%s estado=sem_imagem codigo=%s tentativa=%d retry_s=%.1f",
+                       self.camera_name, code, self.reconnect_attempt, delay)
         return not self._stop_event.wait(delay)
 
     def _reader(self):
+        if self._is_network:
+            self._reader_network()
+            return
         while self.running and not self._stop_event.is_set():
             if self.cap is None or not self.cap.isOpened():
                 try:
@@ -168,9 +210,7 @@ class Capture:
                 # Arquivos devem ser lidos no ritmo original; câmeras ao vivo
                 # já bloqueiam em read() até o próximo quadro.
                 source_text = str(self.source).lower()
-                if isinstance(self.source, str) and not source_text.startswith(
-                    ("rtsp://", "rtsps://", "http://", "https://")
-                ):
+                if isinstance(self.source, str) and not is_network_source(source_text):
                     try:
                         fps = self.cap.get(cv2.CAP_PROP_FPS)
                         self.read_interval = 1.0 / fps if fps and fps > 1 else 0.0
@@ -200,6 +240,133 @@ class Capture:
             if self.read_interval:
                 self._stop_event.wait(self.read_interval)
 
+    @staticmethod
+    def _worker_command():
+        if getattr(sys, "frozen", False):
+            return [sys.executable, "--capture-worker"]
+        return [sys.executable, str(Path(__file__).resolve().parents[1] / "app.py"), "--capture-worker"]
+
+    def _watch_network_worker(self, process, done):
+        while not done.wait(0.25) and not self._stop_event.is_set() and process.poll() is None:
+            with self.lock:
+                last_packet = self._worker_last_packet_at
+                had_frame = self._worker_had_frame
+            if last_packet is None:
+                continue
+            limit = (
+                max(self.frame_stall_timeout_seconds, self.network_read_timeout_seconds) + 1.0
+                if had_frame else
+                2 * (self.network_open_timeout_seconds + self.network_read_timeout_seconds) + 3.0
+            )
+            if time.monotonic() - last_packet <= limit:
+                continue
+            with self.lock:
+                self.last_error = SourceFailure(
+                    "SOURCE_STALLED", "A fonte de rede parou de responder ao leitor isolado."
+                )
+                self.connection_state = "stalled"
+            LOGGER.debug("camera=%s leitor travou após %.1f s; encerrando processo isolado",
+                         self.camera_name, limit)
+            try:
+                process.kill()
+            except OSError:
+                pass
+            return
+
+    def _reader_network(self):
+        while self.running and not self._stop_event.is_set():
+            process = None
+            done = threading.Event()
+            error = None
+            try:
+                process = subprocess.Popen(
+                    self._worker_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, bufsize=0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                with self.lock:
+                    self._worker_process = process
+                    self._worker_last_packet_at = time.monotonic()
+                    self._worker_had_frame = False
+                    self.connection_state = "connecting"
+                request = {
+                    "source": self.source,
+                    "open_timeout": self.network_open_timeout_seconds,
+                    "read_timeout": self.network_read_timeout_seconds,
+                    "fps": self.network_worker_fps,
+                }
+                process.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
+                process.stdin.close()
+                watcher = threading.Thread(
+                    target=self._watch_network_worker, args=(process, done), daemon=True,
+                    name="capture-network-watchdog",
+                )
+                watcher.start()
+                while self.running and not self._stop_event.is_set():
+                    size = int.from_bytes(_read_exact(process.stdout, 4), "big")
+                    if size == 0:
+                        failure_size = int.from_bytes(_read_exact(process.stdout, 4), "big")
+                        if failure_size < 1 or failure_size > 2048:
+                            raise ValueError("Pacote de erro do leitor inválido")
+                        report = json.loads(_read_exact(process.stdout, failure_size))
+                        code = str(report.get("code", ""))
+                        if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,47}", code):
+                            raise ValueError("Código de erro do leitor inválido")
+                        error_type = str(report.get("error_type", ""))
+                        if code not in WORKER_FAILURE_MESSAGES:
+                            raise ValueError("Código de erro do leitor desconhecido")
+                        if error_type and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", error_type):
+                            LOGGER.error("Câmera %s: erro interno no leitor: %s", self.camera_name, error_type)
+                        raise SourceFailure(code, WORKER_FAILURE_MESSAGES[code])
+                    if size < 1 or size > MAX_FRAME_BYTES:
+                        raise ValueError("Quadro recebido com tamanho inválido")
+                    data = _read_exact(process.stdout, size)
+                    frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if frame is None:
+                        raise ValueError("O leitor enviou um quadro inválido")
+                    with self.lock:
+                        self._worker_last_packet_at = time.monotonic()
+                        self._worker_had_frame = True
+                    if self.connection_state != "connected":
+                        self._mark_connected(frame)
+                    else:
+                        self._record_frame(frame)
+            except SourceFailure as failure:
+                error = failure
+            except (EOFError, OSError, ValueError) as failure:
+                error = SourceFailure("SOURCE_WORKER_FAILED", "Leitor isolado da fonte encerrou ou falhou.")
+                if getattr(self.last_error, "code", None) != "SOURCE_STALLED":
+                    LOGGER.warning("camera=%s codigo=SOURCE_WORKER_FAILED erro=%s",
+                                   self.camera_name, type(failure).__name__)
+            except Exception:
+                error = SourceFailure("SOURCE_WORKER_FAILED", "Leitor isolado da fonte falhou.")
+                LOGGER.exception("Falha inesperada no leitor isolado da fonte")
+            finally:
+                done.set()
+                if process is not None:
+                    if process.poll() is None:
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        LOGGER.warning("Leitor de rede não encerrou após solicitação de término")
+                    if process.stdout is not None:
+                        process.stdout.close()
+                with self.lock:
+                    if self._worker_process is process:
+                        self._worker_process = None
+            if self._stop_event.is_set():
+                break
+            with self.lock:
+                stalled_error = self.last_error if getattr(self.last_error, "code", None) == "SOURCE_STALLED" else None
+            if not self._schedule_retry(stalled_error or error or SourceFailure(
+                "SOURCE_WORKER_FAILED", "O leitor da fonte encerrou sem entregar quadros."
+            )):
+                break
+
     def status(self):
         """Return a serializable health snapshot for the panel and logs."""
         now = time.monotonic()
@@ -212,11 +379,12 @@ class Capture:
             error = self.last_error
             return {
                 "state": state,
+                "connection_generation": self.connection_generation,
                 "reconnect_attempt": self.reconnect_attempt,
                 "retry_in_seconds": round(retry_in, 1) if retry_in is not None else None,
                 "last_frame_age_seconds": round(now - self.last_frame_at, 1) if self.last_frame_at else None,
                 "error_code": getattr(error, "code", type(error).__name__) if error else None,
-                "error_message": str(error) if error else None,
+                "error_message": redact_text(error) if error else None,
             }
 
     def read(self):
@@ -241,4 +409,11 @@ class Capture:
     def release(self):
         self.running = False
         self._stop_event.set()
+        with self.lock:
+            process = self._worker_process
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
         self._release_capture()

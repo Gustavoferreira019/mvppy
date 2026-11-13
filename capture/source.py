@@ -10,6 +10,11 @@ import cv2
 
 
 LOGGER = logging.getLogger("vigilai.capture")
+NETWORK_SCHEMES = ("rtsp://", "rtsps://", "rtmp://", "rtmps://", "http://", "https://")
+
+
+def is_network_source(source: Any) -> bool:
+    return isinstance(source, str) and source.strip().lower().startswith(NETWORK_SCHEMES)
 
 
 def safe_release(cap, source, backend_name="backend"):
@@ -19,9 +24,11 @@ def safe_release(cap, source, backend_name="backend"):
     try:
         cap.release()
     except cv2.error as error:
-        LOGGER.warning("OpenCV não conseguiu liberar %s da fonte %r: %s", backend_name, source, error)
+        LOGGER.warning("OpenCV não conseguiu liberar a captura (%s): %s",
+                       backend_name, type(error).__name__)
     except Exception as error:
-        LOGGER.warning("Não foi possível liberar %s da fonte %r: %s", backend_name, source, error)
+        LOGGER.warning("Não foi possível liberar a captura (%s): %s",
+                       backend_name, type(error).__name__)
 
 
 class SourceFailure(RuntimeError):
@@ -68,11 +75,8 @@ def _open_capture(value: Any, backend: int, backend_name: str, open_timeout_seco
     try:
         return cv2.VideoCapture(value, backend, params)
     except (TypeError, cv2.error):
-        LOGGER.warning(
-            "O backend %s não aceitou timeouts de rede para %r; usando a abertura padrão.",
-            backend_name,
-            value,
-        )
+        LOGGER.warning("O backend %s não aceitou timeouts de rede; usando a abertura padrão.",
+                       backend_name)
         return cv2.VideoCapture(value, backend)
 
 
@@ -139,12 +143,14 @@ def open_source(
         except cv2.error as error:
             detail = str(error).replace("\n", " ")
             failures.append(f"{backend_name}: {detail}")
-            LOGGER.exception("OpenCV falhou ao abrir a fonte %r usando %s", value, backend_name)
+            LOGGER.warning("OpenCV falhou ao abrir a fonte usando %s: %s",
+                           backend_name, type(error).__name__)
             safe_release(cap, value, backend_name)
         except Exception as error:
             detail = str(error).replace("\n", " ")
             failures.append(f"{backend_name}: {detail}")
-            LOGGER.exception("Falha inesperada ao abrir a fonte %r usando %s", value, backend_name)
+            LOGGER.warning("Falha inesperada ao abrir a fonte usando %s: %s",
+                           backend_name, type(error).__name__)
             safe_release(cap, value, backend_name)
 
     frame_failed = any("abriu, mas" in failure for failure in failures)
@@ -160,7 +166,7 @@ def open_source(
     raise SourceFailure(code, message, "; ".join(failures))
 
 
-def probe_source(source: Any):
+def probe_source(source: Any, *, log_failure=True):
     """Return ``(opened, width, height, failure)`` without leaking OpenCV errors."""
     cap = None
     try:
@@ -168,10 +174,11 @@ def probe_source(source: Any):
         height, width = frame.shape[:2]
         return True, int(width), int(height), None
     except SourceFailure as failure:
-        LOGGER.warning("Teste de fonte %r falhou: %s (%s)", source, failure.public_message(), failure.detail)
+        if log_failure:
+            LOGGER.warning("Teste da fonte falhou: %s", failure.public_message())
         return False, 0, 0, failure
     except Exception as error:
-        LOGGER.exception("Erro inesperado ao testar a fonte %r", source)
+        LOGGER.exception("Erro inesperado ao testar a fonte")
         failure = SourceFailure("SOURCE_PROBE_ERROR", "O teste da fonte terminou com um erro inesperado.", str(error))
         return False, 0, 0, failure
     finally:

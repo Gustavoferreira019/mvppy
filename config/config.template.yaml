@@ -8,11 +8,33 @@ capture:
     reconnect_initial_seconds: 2
     reconnect_max_seconds: 30
     reconnect_stable_seconds: 60
-    webcam_retry_seconds: 10
+    network_worker_fps: 10
 detector:
   model_path: models/yolov8n.pt
   confidence: 0.5
   classes: [person, car, dog, cat, bird, backpack, handbag, suitcase, bottle, cup, laptop, cell phone]
+tracking:
+  enabled: true
+  model_path: models/person-reidentification-retail-0287.xml
+  min_similarity: 0.75
+  min_margin: 0.12
+  max_gap_seconds: 90
+pilot:
+  enabled: true
+  camera_offline_alert_seconds: 30
+  product_classes: [bottle, cup, laptop, cell phone]
+  minimum_checkout_seconds: 15
+  continuous_fps: 5
+  segment_seconds: 10
+  retention_seconds: 900
+  buffer_max_size: [960, 540]
+  review_fps: 5
+  evidence_clip_seconds: 30
+  telegram:
+    enabled: false
+    chat_id: ''
+    chat_title: ''
+    token_env: VIGILAI_TELEGRAM_BOT_TOKEN
 performance:
   inference_fps: 5
   display_fps: 20

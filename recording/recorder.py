@@ -1,11 +1,15 @@
 from collections import deque
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 import re
 import unicodedata
 
 import cv2
+
+
+LOGGER = logging.getLogger("vigilai.events")
 
 
 class EventRecorder:
@@ -34,6 +38,7 @@ class EventRecorder:
         self.annotated_buffer.append(analyzed.copy())
         if self.writer is None and events:
             self._start(frame, events[0])
+            self.active_event["timeline"].extend(events[1:])
             return
         if self.writer is not None:
             if events:
@@ -52,6 +57,12 @@ class EventRecorder:
     def close(self):
         if self.writer is not None:
             self._finish()
+
+    def reset_source(self):
+        """Encerra um evento e descarta quadros anteriores a reconexao."""
+        self.close()
+        self.buffer.clear()
+        self.annotated_buffer.clear()
 
     def _start(self, frame, event):
         height, width = frame.shape[:2]
@@ -91,6 +102,8 @@ class EventRecorder:
         self.metadata_path = metadata_path
         self.started_at = datetime.now().timestamp()
         self.finish_at = self.started_at + self.after_seconds
+        LOGGER.info("Evento %s iniciado: câmera=%s área=%s classe=%s",
+                    self.incident_id, event.get("camera_id"), event.get("zone_id"), event.get("label"))
 
     @staticmethod
     def _safe_segment(value, fallback):
@@ -164,6 +177,8 @@ class EventRecorder:
             )
 
     def _finish(self):
+        incident_id = self.incident_id
+        event_count = len(self.active_event.get("timeline", []))
         self.writer.release()
         if self.annotated_writer is not None:
             self.annotated_writer.release()
@@ -177,3 +192,4 @@ class EventRecorder:
         self.finish_at = None
         self.started_at = None
         self.incident_id = None
+        LOGGER.info("Evento %s concluído: detecções na linha do tempo=%d", incident_id, event_count)
