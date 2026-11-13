@@ -1,53 +1,73 @@
 VIGIL.AI — NOTAS DA VERSÃO
-Versão Alpha 0.2.1
+Versão Alpha 0.3.2
 
 SOBRE ESTA ATUALIZAÇÃO
 
-Esta é uma atualização de estabilidade e configuração da Alpha 0.2.0. Ela melhora o cadastro de fontes, a edição de áreas monitoradas e a clareza do painel.
+Esta atualização reúne o piloto de ocorrências, o recebimento RTMP, a recuperação de fontes e a revisão dos registros. O pacote inicia sem câmeras cadastradas e preserva os cadastros feitos depois da instalação.
 
-MELHORIAS NO CONFIGURADOR
+AJUSTES DESTA BUILD
 
-- A câmera não é aberta automaticamente ao iniciar o painel nem quando não existe cadastro salvo.
-- Webcams só são verificadas quando o usuário clica em **Detectar webcams** ou **Testar conexão**.
-- A lista de webcams mostra apenas dispositivos que conseguiram abrir e entregar imagem durante a detecção.
-- Uma fonte já vinculada a uma câmera não pode ser cadastrada novamente até que o cadastro original seja excluído.
-- A tela de edição mostra a fonte vinculada em modo somente leitura.
-- Mensagens e logs de erro ficaram mais claros para fontes indisponíveis, ocupadas ou sem imagem.
-- Câmeras IP/NVR agora usam timeout de abertura e leitura, além de reconexão automática com intervalos progressivos.
-- Webcams indisponíveis aguardam mais tempo entre as tentativas para evitar uso excessivo do dispositivo.
+- O cadastro oferece somente câmeras de rede RTSP, câmeras que enviam RTMP e streams RTMP/RTMPS de leitura. Webcam e busca ONVIF não aparecem no painel.
+- O painel organiza cadastro, edição, ocorrências e Telegram em abas. Áreas nomeadas e classes monitoradas são configuradas por câmera.
+- Falhas de câmera, reconexões, gravação e entrega de alertas têm mensagens de diagnóstico com códigos, sem expor credenciais de vídeo nos logs.
+- O manual acompanha o fluxo atual do painel e os arquivos de log do pacote.
 
-ÁREAS MONITORADAS
+FONTES DE VÍDEO
 
-- É possível adicionar várias áreas, selecionar a desejada e excluir a área selecionada.
-- Uma nova área começa sem reutilizar o nome da área anterior.
-- Alterar o nome, o tipo ou os limites atualiza imediatamente a etiqueta da área e a prévia.
-- O painel explica o que são detecções monitoradas, áreas monitoradas e os tipos Interesse, Produtos, Caixa, Entrada e Saída.
-- A interface mantém pelo menos uma área por câmera, pois ela é necessária para o monitoramento.
-- A passagem de uma pessoa ou objeto rastreado entre áreas nomeadas, como Entrada → Produtos → Saída, é registrada na linha do tempo do mesmo clipe.
+- O cadastro agora aceita a URL de leitura de um stream RTMP ou RTMPS já publicado. O teste só confirma a conexão quando recebe imagem.
+- Fontes RTMP/RTMPS usam as tentativas de reconexão das demais câmeras de rede quando o vídeo cai.
+- A opção ONVIF e a busca automática de dispositivos foram retiradas do configurador. Para equipamentos compatíveis, use o endereço RTSP.
+- Para câmeras que enviam RTMP, o VIGIL.AI gera um endereço exclusivo, recebe o vídeo pelo receptor incluído no pacote Windows e só libera a prévia após receber imagem. O canal salvo é restaurado na próxima abertura e revogado quando a câmera é excluída.
+- A função RTMP personalizado depende do modelo da câmera. A conexão integrada foi validada com um transmissor de teste; modelos Mibo específicos ainda precisam ser testados em equipamento real. O recebimento pela internet exige configuração adicional de rede e proteção da transmissão.
+
+PILOTO DE OCORRÊNCIAS (EM VALIDAÇÃO)
+
+- Rastros locais de pessoas podem ser associados entre câmeras por aparência e horário com um ID temporário de visita. Associações ambíguas ficam indicadas como incertas.
+- Áreas do tipo Produtos, Caixa e Saída alimentam hipóteses de retirada, transferência, devolução, tempo observado no caixa e saída. A análise de objetos usa classes genéricas: garrafa, copo, notebook e celular.
+- Casos que atendem aos critérios ficam disponíveis em **Revisar ocorrências**, com um clipe curto sincronizado das câmeras envolvidas e classificação humana como Possível furto, Alarme falso ou Inconclusivo.
+- O envio opcional por Telegram pode transmitir um pré-alerta e, após a montagem, o vídeo resumido para revisão. O limite interno de envio é 8 MB; acima disso, o responsável recebe orientação para consultar o caso no painel.
+- O configurador agora permite vincular um grupo privado do cliente pelo comando temporário mostrado na seção Telegram, enviar uma mensagem de teste e desvincular o grupo. O número de telefone do cliente não é necessário. O token do bot continua sendo configurado pelo técnico fora do YAML.
+- O buffer temporário usa até 960×540 a 5 quadros por segundo, em segmentos de 10 segundos e retenção padrão de 15 minutos. O clipe da ocorrência tem 30 segundos por padrão: 15 antes e 15 depois da saída observada. O configurador permite alterar a duração total de 2 a 60 segundos por câmera. O caso aguarda os segundos posteriores sem interromper o monitoramento; casos pendentes são retomados após reinício. Falta de imagem encurta o clipe e aparece no painel.
+- Essas regras são experimentais e exigem validação com vídeos reais antes de uso operacional. Nenhum caso confirma furto ou pagamento por si só.
+
+CONEXÃO E RECUPERAÇÃO DE CÂMERAS
+
+- Câmeras IP, RTSP e NVR agora possuem limite de tempo para abrir o stream e receber quadros.
+- Quando uma fonte de rede cai, o VIGIL.AI tenta reconectar automaticamente em intervalos progressivos, sem sobrecarregar a câmera ou a rede.
+- Após uma conexão estável, o intervalo de reconexão volta ao tempo inicial.
+- O painel pode mostrar os estados **Conectando**, **Reconectando**, **Sem quadros**, **Ativa** e **Desativada**.
+- Se o Telegram estiver configurado, uma câmera que ficar sem imagem por pelo menos 30 segundos gera um aviso. Quando ela voltar a transmitir, o cliente recebe uma mensagem de recuperação. Quedas rápidas não geram esses avisos.
+- O leitor de câmera IP/RTSP agora funciona em processo separado. Se a leitura travar, o programa encerra esse leitor e tenta reconectar a câmera automaticamente. A análise daquela fonte fica indisponível durante a queda; a falta de imagem na saída não conta como saída de uma pessoa.
+
+CONFIABILIDADE DOS ALERTAS E EVIDÊNCIAS
+
+- Alertas e vídeos destinados ao Telegram agora entram em uma fila persistente antes do envio. Se a conexão cair, o programa tenta novamente em intervalos progressivos.
+- Ao reiniciar, o VIGIL.AI retoma envios pendentes e pode reconstruir um vídeo interrompido usando os trechos originais já preservados.
+- O iniciador tenta reiniciar o núcleo após uma falha inesperada, com limite para evitar reinícios contínuos.
+- Dados de acesso RTSP deixam de aparecer nas URLs de teste e prévia do navegador; os diagnósticos ocultam URLs e senhas.
+- O painel local continua sendo necessário para revisar casos e baixar vídeos que excedam o limite de envio do Telegram.
+
+ÁREAS E LINHA DO TEMPO
+
+- A passagem de uma pessoa ou objeto rastreado entre áreas nomeadas é registrada mesmo quando as áreas encostam.
+- Um percurso como `Varanda → Corredor → Saída` aparece na linha do tempo do mesmo incidente.
 - Cada transição mantém a gravação ativa pelos segundos posteriores configurados, respeitando o limite máximo do clipe.
-- Os incidentes agora ficam em uma pasta própria por câmera, com referências em diretórios separados por área para consulta sem duplicar vídeos.
+- A sequência registrada é uma evidência para análise humana; ela ainda não confirma automaticamente um furto.
+- O rastreamento de cada câmera agora mantém IDs próprios e é reiniciado quando a fonte reconecta, evitando que imagens de câmeras diferentes compartilhem o mesmo estado de rastreamento.
 
-MONITORAMENTO E PRÉVIA
+ARQUIVOS DE EVIDÊNCIA
 
-- O monitoramento é aberto manualmente ao editar uma câmera cadastrada.
-- Fechar a janela de vídeo fecha apenas a visualização; o processamento continua enquanto o programa principal estiver aberto.
-- Quando uma fonte já está em uso pelo monitoramento, o painel evita abrir uma segunda conexão concorrente.
-
-PACOTE E DOCUMENTAÇÃO
-
-- O pacote continua sendo gerado sem câmeras e sem credenciais do computador que criou a build.
-- O ZIP inclui o manual `LEIA-ME.txt` e este arquivo `NOTAS-DA-VERSAO.txt`.
-- O arquivo de configuração inicial e o modelo de detecção foram organizados internamente para tornar a distribuição mais previsível.
-
-COMPORTAMENTO ATUAL DAS ÁREAS
-
-Um evento é criado quando o centro de uma classe selecionada entra em uma área daquela câmera. A passagem entre áreas também é registrada na linha do tempo do clipe. Os tipos de área organizam e identificam a região na prévia, mas ainda não possuem regras próprias. Por exemplo, Produtos + Saída ainda não gera, sozinho, uma conclusão de possível furto.
+- Cada incidente mantém um único vídeo original, um vídeo analisado e um arquivo JSON completo.
+- Cada área configurada recebe uma pasta própria dentro da câmera, usando o nome definido no painel, como `varanda`, `backyard` ou `corredor`.
+- As pastas de área contêm referências JSON para os incidentes relacionados àquela área, sem duplicar vídeos no disco.
+- Quando duas áreas têm o mesmo nome, o sistema acrescenta o ID somente para evitar conflito de pastas.
 
 LIMITAÇÕES CONHECIDAS DA VERSÃO ALPHA
 
 - O VIGIL.AI identifica objetos e registra eventos; ele não confirma automaticamente um furto.
 - Mercadorias específicas, marcas, latas e comportamentos como ocultar um item exigem modelos e regras adicionais.
-- Não há envio automático para Telegram, processamento em nuvem, usuários no painel ou atualização automática.
+- A associação entre câmeras e a montagem do clipe da ocorrência são provisórias; podem errar ou ter lacunas se a pessoa não for reconhecida ou uma câmera perder conexão. O clipe não equivale à gravação integral da visita.
+- Não há processamento em nuvem, usuários no painel ou atualização automática. O Telegram depende de configuração técnica.
 - A análise funciona enquanto o programa principal está aberto.
 
 ANTES DE ATUALIZAR
@@ -56,4 +76,4 @@ Faça uma cópia da pasta da instalação atual, incluindo `core\config` e os ev
 
 SUPORTE PARA TESTE
 
-Ao relatar um problema, informe a versão acima, o tipo e o modelo da câmera, a mensagem exibida e o horário aproximado. Se necessário, envie `core.log` ou `configurator.log`, removendo senhas e endereços de acesso.
+Ao relatar um problema, informe a versão acima, o tipo e o modelo da câmera, a mensagem exibida e o horário aproximado. Se necessário, envie os arquivos recentes `core\logs\core-*.log`, `core\logs\configurator-*.log` e `core\logs\*-stdio-*.log` da pasta extraída, conferindo antes se não há dados de acesso.

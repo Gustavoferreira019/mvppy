@@ -5,7 +5,7 @@ if ($args.Count -eq 2 -and ($args[0] -eq '--name' -or $args[0] -eq '-Name')) {
     $name = $args[1]
 }
 else {
-    throw 'O parâmetro --name é obrigatório. Uso: .\scripts\build-release.ps1 --name alpha-0.1.0'
+    throw 'O parâmetro --name é obrigatório. Uso: .\scripts\build-release.ps1 --name alpha-0.3.2'
 }
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path

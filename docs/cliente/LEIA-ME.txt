@@ -1,5 +1,5 @@
 VIGIL.AI — MANUAL DO USUÁRIO
-Versão Alpha 0.2.1
+Versão Alpha 0.3.2
 
 1. SOBRE O VIGIL.AI
 
@@ -9,31 +9,25 @@ Esta versão Alpha funciona localmente no computador. O processamento, os vídeo
 
 2. INSTALAÇÃO E ABERTURA
 
-1. Extraia `VigilAI-alpha-0.2.1.zip` para uma pasta do computador.
+1. Extraia o ZIP do VIGIL.AI recebido para uma pasta do computador.
 2. Mantenha todos os arquivos e subpastas juntos.
-3. Clique duas vezes em `VigilAI-alpha-0.2.1.exe`.
+3. Clique duas vezes no executável `VigilAI-...exe` dessa versão.
 4. O navegador abrirá o painel em `http://127.0.0.1:8765`.
 
 O pacote já contém os componentes necessários.
 
 A instalação começa sem nenhuma câmera cadastrada. Depois que você salvar uma câmera, o cadastro fica guardado no computador. Ao fechar e abrir o VIGIL.AI novamente, as fontes, zonas e demais configurações salvas retornam automaticamente.
- O cliente não precisa instalar Python. O programa principal precisa permanecer aberto para analisar as câmeras e gravar eventos. Fechar apenas a janela de vídeo não interrompe o monitoramento.
+O cliente não precisa instalar Python. O programa principal precisa permanecer aberto para analisar as câmeras e gravar eventos. Fechar apenas a janela de vídeo não interrompe o monitoramento.
 
-Se o navegador não abrir, acesse o endereço acima manualmente. Se o programa fechar ou mostrar uma mensagem de erro, consulte os arquivos `launcher_error.log`, `core.log` e `configurator.log` na pasta do programa.
+Se o navegador não abrir, acesse o endereço acima manualmente. Se o programa fechar ou mostrar uma mensagem de erro, consulte `core\logs\launcher_error.log` e os arquivos mais recentes `core\logs\core-*.log` e `core\logs\configurator-*.log` na pasta extraída do programa.
 
 3. PRIMEIRO CADASTRO
 
-1. No campo **Seção**, escolha **Adicionar câmera**.
-2. Escolha o tipo de fonte.
+No menu superior, escolha **Adicionar câmera**. O cadastro possui três etapas:
 
-A tela de cadastro não abre a webcam automaticamente. Clique em **Detectar webcams** para listar somente dispositivos reais que o OpenCV conseguiu abrir e ler. A câmera só é acessada durante essa detecção ou quando você clica em **Testar conexão**.
-3. Informe um nome fácil de reconhecer, como `Entrada`, `Caixa` ou `Estoque`.
-4. Preencha os campos obrigatórios exibidos para aquela fonte.
-5. Clique em **Testar conexão**.
-6. Depois da mensagem de sucesso, confira a prévia.
-7. Desenhe o retângulo da área que será monitorada.
-8. Ajuste os segundos antes e depois do evento.
-9. Clique em **Salvar configuração**.
+1. **Fonte e conexão:** informe um nome fácil de reconhecer, como `Entrada`, `Caixa` ou `Estoque`, escolha o tipo de fonte e preencha os dados exibidos. Para RTSP ou URL de leitura RTMP/RTMPS, clique em **Testar conexão**. Para uma câmera que envia RTMP, clique em **Gerar endereço para câmera**, configure o endereço na câmera e aguarde a confirmação de vídeo. O estado aparece na própria etapa.
+2. **Áreas e detecções:** depois que a conexão funcionar, clique em **Continuar para áreas**. Confira a prévia, escolha as detecções e desenhe as áreas que serão monitoradas. Em telas grandes, a prévia fica ao lado dos controles.
+3. **Revisar e salvar:** confira o resumo, ajuste os tempos de gravação e clique em **Salvar configuração**.
 
 A câmera não abre automaticamente em uma janela depois do cadastro. Para visualizá-la, escolha **Câmeras cadastradas**, clique no cartão da câmera e use **Abrir monitoramento** na tela de edição.
 
@@ -41,23 +35,21 @@ A prévia, a zona e os campos de gravação só ficam disponíveis depois de uma
 
 4. TIPOS DE FONTE
 
-WEBCAM DO NOTEBOOK/USB
-
-Clique em **Detectar webcams** e selecione uma entrada encontrada. A lista mostra somente índices que foram abertos e entregaram um quadro; se não houver webcam, nenhuma entrada será criada. Depois, clique em **Testar conexão** para confirmar a fonte antes de salvar.
-
-Depois de cadastrada, a webcam fica vinculada àquela câmera e não pode ser usada em outro cadastro. Para reutilizá-la, exclua primeiro o cadastro original.
-
-CÂMERA ONVIF (WI-FI OU REDE)
-
-Use **Buscar câmeras ONVIF** e selecione o dispositivo encontrado. O endereço IP ou host será preenchido automaticamente e ficará bloqueado para edição. Informe usuário e senha. O equipamento precisa estar acessível na mesma rede e ter ONVIF habilitado.
-
-Quando a câmera fornecer o endereço de vídeo, o VIGIL.AI preencherá os dados automaticamente. Se nenhum dispositivo for encontrado, confira a rede, o endereço, as credenciais e as permissões do equipamento. Alguns modelos não oferecem ONVIF; nesses casos, use RTSP manual.
-
 CÂMERA DE REDE (RTSP MANUAL)
 
-Use esta opção quando a câmera ou o NVR não aparecer na busca ONVIF. Informe endereço, usuário, senha, fabricante, canal, stream, protocolo e porta.
+Use esta opção quando a câmera ou o NVR oferecer um endereço RTSP. O VIGIL.AI se conecta à câmera para buscar o vídeo. Informe endereço, usuário, senha, fabricante, canal, stream, protocolo e porta.
 
 O caminho RTSP é montado pelo VIGIL.AI a partir desses dados e fica somente para leitura. O cliente não precisa construir a URL manualmente. A estrutura exata depende do fabricante e do modelo.
+
+STREAM RTMP/RTMPS
+
+Use esta opção se o vídeo já está publicado em outro servidor RTMP acessível ao computador que executa o VIGIL.AI. O VIGIL.AI busca esse vídeo pela URL fornecida; ele não gera uma URL de publicação neste modo. Informe a URL completa de leitura do stream, por exemplo `rtmp://servidor:1935/live/minha-chave`. Clique em **Testar conexão** somente quando a transmissão estiver ativa. Depois confira a prévia e salve o cadastro.
+
+CÂMERA QUE ENVIA RTMP
+
+Use esta opção se o aplicativo da câmera permite configurar um destino RTMP personalizado. A câmera envia o vídeo para o receptor incluído no VIGIL.AI. Informe um nome, confirme o endereço deste computador na rede e clique em **Gerar endereço para câmera**. Copie a URL mostrada para o aplicativo da câmera e inicie a transmissão. O VIGIL.AI recebe o vídeo automaticamente e mostra **Aguardando transmissão** até chegar uma imagem válida. Quando aparecer **Vídeo recebido**, confira a prévia, ajuste as áreas e salve. O pacote Windows já inclui o receptor necessário; não é preciso instalar outro programa.
+
+Se o aplicativo pedir servidor e chave em campos separados, use o endereço até `/live` como servidor e a parte final como chave, seguindo as instruções do modelo. A câmera precisa alcançar o IP exibido, e a porta TCP 1935 precisa estar acessível na rede privada. A compatibilidade varia por modelo, inclusive nas linhas Mibo. Usar câmeras fora da rede local exige configuração técnica adicional de rede e proteção do vídeo.
 
 NVR
 
@@ -67,7 +59,7 @@ Cada canal cadastrado terá sua própria zona, estado e gravação. Canais que n
 
 5. CÂMERAS CADASTRADAS E EDIÇÃO
 
-Escolha **Câmeras cadastradas** no campo **Seção** para ver os cadastros. Clique no cartão desejado para abrir a edição.
+Escolha **Câmeras cadastradas** no menu superior para ver os cadastros. Clique no cartão desejado para abrir a edição.
 
 Na edição:
 
@@ -78,7 +70,7 @@ Na edição:
 - **Salvar configuração** aplica a alteração sem reiniciar o programa;
 - **Excluir câmera** remove o cadastro e libera a fonte para novo uso.
 
-Uma fonte vinculada não pode ser testada ou cadastrada novamente em outra câmera. Essa regra vale para webcam, câmera IP, ONVIF, RTSP e canais de NVR.
+Uma fonte vinculada não pode ser testada ou cadastrada novamente em outra câmera. Essa regra vale para câmeras IP, RTSP, RTMP/RTMPS e canais de NVR.
 
 O cartão mostra **Ativa** quando o processo principal está acompanhando aquela fonte. **Desativada** significa que ela não está sendo processada naquele momento, por exemplo porque o programa principal está fechado ou a câmera não está habilitada na configuração.
 
@@ -98,7 +90,7 @@ Cada câmera possui suas próprias detecções e áreas. A configuração de uma
 
 O VIGIL.AI cria um evento quando o centro de uma classe selecionada entra em qualquer área configurada para aquela câmera. Enquanto o mesmo objeto permanece na área, ele não gera eventos repetidos. Se sair e entrar novamente, o sistema respeita o intervalo de proteção configurado para os eventos.
 
-Inclua somente os locais que devem ser observados. Evite calçadas, portas ou áreas de circulação normal quando elas não fizerem parte do objetivo. Se duas áreas se sobrepõem, o sistema registra a primeira área cadastrada que contém a detecção.
+Inclua somente os locais que devem ser observados. Evite calçadas, portas ou áreas de circulação normal quando elas não fizerem parte do objetivo. Se duas áreas se sobrepõem, o sistema registra a passagem por ambas.
 
 7.1. DETECÇÕES MONITORADAS
 
@@ -108,7 +100,7 @@ No bloco **Detecções monitoradas**, marque somente o que aquela câmera deve o
 - **Volumes pessoais:** mochila, bolsa e mala;
 - **Objetos comuns:** garrafa, copo, notebook e celular.
 
-Marcar uma classe não confirma um furto. A classe apenas passa a ser elegível para gerar um evento ao entrar em uma área monitorada. Latas, marcas, mercadorias específicas e ações como esconder um produto exigem modelos e regras adicionais, que não fazem parte desta versão Alpha.
+Marcar uma classe não confirma um furto. A classe passa a ser elegível para gerar um evento ao entrar em uma área monitorada. O piloto também analisa automaticamente pessoa, volumes pessoais e os objetos comuns configurados para suas regras. Latas, marcas, mercadorias específicas e ações como esconder um produto dentro da roupa ainda não são reconhecidas com segurança.
 
 7.2. ÁREAS MONITORADAS
 
@@ -122,7 +114,7 @@ Os tipos servem para organizar e identificar as áreas na prévia:
 - **Entrada:** ponto de acesso ao ambiente;
 - **Saída:** ponto de saída do ambiente.
 
-Nesta versão Alpha, todos os tipos usam a mesma regra de evento: uma classe marcada entrou na área. O tipo muda a identificação e a cor da área na prévia, mas ainda não aplica regras especiais, como relacionar Produtos + Saída a um possível furto.
+Os tipos identificam e colorem as áreas na prévia. **Produtos**, **Caixa** e **Saída** também alimentam as regras experimentais de possíveis ocorrências. Configure a área Produtos sobre o expositor, Caixa sobre o lugar onde a pessoa permanece ao pagar e Saída sobre a passagem final. Entrada e Área de interesse ajudam a descrever o percurso e registrar eventos comuns.
 
 Para trabalhar com mais de uma área, clique em **Adicionar outra área**. Selecione a etiqueta da área para editar seus dados. Use **Excluir área selecionada** para removê-la. A câmera precisa manter pelo menos uma área monitorada. Depois de salvar, as áreas aparecem também na janela de monitoramento e no vídeo de análise.
 
@@ -136,7 +128,7 @@ Ao caminhar da Entrada para Produtos e depois para Saída, a mesma pessoa rastre
 
 O arquivo JSON do clipe mostra essa sequência de áreas. Se a pessoa permanecer na mesma área, não são gerados eventos contínuos; o intervalo de proteção evita repetições da mesma entrada.
 
-Os tipos Entrada, Produtos e Saída identificam e colorem as regiões, mas nesta versão ainda não concluem automaticamente que houve um furto. A sequência fica registrada como evidência para análise humana; uma regra que atribua risco a “pessoa entrou, passou por produtos e saiu” será uma evolução futura.
+O tipo **Produtos** permite observar alguns objetos genéricos se movimentando perto de pessoas. O tipo **Caixa** conta o tempo observado com cada item, e **Saída** pode encerrar uma visita após a pessoa desaparecer da imagem sem reaparecer por alguns segundos. O sistema pode abrir um caso para revisão; essa sequência não comprova pagamento nem furto.
 
 8. EVENTOS E CLIPES
 
@@ -145,6 +137,8 @@ Quando uma pessoa entra na zona, o VIGIL.AI mantém os segundos anteriores confi
 Os arquivos ficam organizados por câmera em:
 
 `events\\clips\\NomeDaCamera\\`
+
+No pacote Windows, procure essa pasta dentro de `core\\events\\clips\\`. Na execução pelo código-fonte, ela fica em `events\\clips\\` na raiz do projeto.
 
 Dentro dessa pasta:
 
@@ -158,17 +152,27 @@ Cada área configurada recebe sua própria pasta, usando o nome dado no painel. 
 
 Os arquivos são salvos no computador que executa o VIGIL.AI. Garanta espaço livre suficiente em disco. O programa precisa estar aberto para detectar movimentos e gerar novos eventos.
 
+8.1. OCORRÊNCIAS PARA REVISÃO
+
+Quando as áreas Produtos, Caixa e Saída estão configuradas, o piloto tenta associar a mesma pessoa entre câmeras e acompanha somente objetos genéricos que o modelo consegue ver: garrafa, copo, notebook e celular. Uma retirada, transferência, devolução ou possível ocultação é uma hipótese produzida a partir do movimento e da proximidade na imagem. Itens pequenos, latas, marcas e produtos específicos podem não ser detectados. Roupa e mochila podem ocultar totalmente um item; nesse caso o sistema não comprova o que aconteceu.
+
+Ao observar uma pessoa com um item associado deixando a área Saída, o VIGIL.AI aguarda alguns segundos para verificar se ela reaparece. Se não houver passagem observada no Caixa, se o tempo observado com aquele item no Caixa for inferior ao limite configurado ou houver indício de ocultação, cria uma **possível ocorrência para revisão**. Passar pelo Caixa não comprova pagamento. Sair da imagem também não comprova que a pessoa deixou o comércio; por isso toda ocorrência precisa ser conferida por alguém.
+
+Abra **Revisar ocorrências** no topo do painel. Cada cartão mostra os indícios e o estado da montagem do vídeo. Quando o vídeo estiver pronto, use **Baixar clipe da ocorrência**. Por padrão, ele mostra 15 segundos antes e 15 segundos depois da saída observada que gerou o caso. Na edição da câmera, o técnico pode alterar a duração total entre 2 e 60 segundos; o programa divide o valor igualmente antes e depois. Se a gravação disponível for menor, o clipe será encurtado e o painel mostrará a falta de imagem. O vídeo não mostra a visita inteira. Depois da análise, classifique como **Possível furto**, **Alarme falso** ou **Inconclusivo** e acrescente uma observação. Se o clipe for insuficiente, use **Inconclusivo**. Essa classificação fica salva para consulta; ela não treina o modelo automaticamente.
+
+As ocorrências ficam em `core\\events\\clips\\cases\\C-...\\` no pacote Windows, no computador que executa o programa. A pasta contém `caso.json`, `revisao.json` após a classificação, os segmentos usados e `evidencia.mp4` quando a montagem termina. O programa mantém um buffer temporário reduzido por até 15 minutos, salvo ajuste técnico; casos gerados preservam cópias apenas dos segmentos próximos aos momentos escolhidos. Se um momento ocorrer antes desse período ou houver falha de câmera, a evidência terá lacunas. Os casos salvos permanecem no disco até serem removidos por um responsável. O monitoramento e a gravação funcionam somente enquanto o programa principal estiver aberto.
+
+Um técnico pode ativar o envio opcional ao Telegram. Crie um grupo privado somente para as pessoas autorizadas a receber as imagens deste comércio e adicione o bot indicado pelo técnico. No painel, abra a aba **Telegram**. O técnico gera um código temporário, você envia o comando mostrado no próprio grupo e ele clica em **Verificar grupo**. Uma mensagem confirma que este grupo foi vinculado. Use **Enviar mensagem de teste** para conferir o destino. Não é necessário informar seu número de telefone ao VIGIL.AI. Cada instalação do piloto atende um cliente e um grupo por vez; para trocar o grupo, faça um novo vínculo.
+
+Nesse modo, o grupo recebe primeiro um aviso de possível ocorrência e depois o clipe, quando terminar a gravação dos segundos posteriores ao evento, se o arquivo tiver até 8 MB. Se ultrapassar esse limite interno ou o envio falhar, use **Revisar ocorrências** no computador do VIGIL.AI. O envio começa desligado e o técnico precisa configurar o token do bot antes de fazer o vínculo. A classificação humana feita no painel não altera automaticamente o modelo de IA. Retire do grupo quem deixar de ter autorização para ver os vídeos.
+
 9. ESTADOS E PROBLEMAS COMUNS
 
 **OFFLINE ou conexão recusada**
 
-Confira energia, cabo ou Wi-Fi, endereço IP, porta, usuário, senha e permissões RTSP/ONVIF. Verifique também se outro programa ou gravador já está ocupando o dispositivo.
+Confira energia, cabo ou Wi-Fi, endereço IP, porta, usuário e senha. Para RTMP, confira se a câmera está publicando no servidor e se o VIGIL.AI recebeu a URL de leitura correta. Verifique também se outro programa ou gravador já está ocupando o dispositivo.
 
-Para câmera IP, ONVIF ou NVR, o VIGIL.AI tenta reconectar automaticamente quando o stream cai. As tentativas começam após poucos segundos e aumentam gradualmente até 30 segundos para não sobrecarregar a rede ou o equipamento. O cartão da câmera pode mostrar **Reconectando** enquanto isso acontece; quando o vídeo volta a ficar estável, o intervalo volta ao normal.
-
-**Webcam sem imagem, congelada ou com ruído**
-
-Feche Teams, Zoom, OBS e o aplicativo nativo da câmera. O Windows normalmente permite que apenas um processo acesse a webcam por vez. Confirme também se o índice selecionado corresponde à webcam correta.
+Para câmera IP, RTSP, RTMP/RTMPS ou NVR, o VIGIL.AI tenta reconectar automaticamente quando o stream cai. As tentativas começam após poucos segundos e aumentam gradualmente até 30 segundos para não sobrecarregar a rede ou o equipamento. O cartão da câmera pode mostrar **Reconectando** enquanto isso acontece; quando o vídeo volta a ficar estável, o intervalo volta ao normal.
 
 **A câmera já está vinculada**
 
@@ -176,18 +180,18 @@ Edite o cadastro original ou exclua-o antes de tentar usar a mesma fonte novamen
 
 **O navegador não abre**
 
-Abra `http://127.0.0.1:8765` manualmente. Se o painel não responder, confira se o launcher continua aberto e consulte `configurator.log`.
+Abra `http://127.0.0.1:8765` manualmente. Se o painel não responder, confira se o launcher continua aberto e consulte os arquivos recentes `core\logs\configurator-*.log` e `core\logs\configurator-stdio-*.log`.
 
 10. DESEMPENHO E PRIVACIDADE
 
 Para várias câmeras, prefira o stream secundário quando disponível, reduza a resolução de exibição e evite abrir muitas janelas de vídeo ao mesmo tempo. Uma GPU compatível pode melhorar a detecção, mas esta versão também pode ser testada em CPU com poucas câmeras.
 
-Os vídeos e as credenciais ficam localmente nesta versão. Proteja a pasta do programa e não compartilhe arquivos de configuração que contenham usuários, senhas, endereços privados ou URLs RTSP.
+Os vídeos e as credenciais ficam localmente nesta versão. Proteja a pasta do programa e não compartilhe arquivos de configuração que contenham usuários, senhas, endereços privados ou URLs RTSP/RTMP.
 
 11. LIMITAÇÕES DA VERSÃO ALPHA
 
-Esta versão ainda não possui envio automático para Telegram, processamento em nuvem, autenticação de usuários no painel, instalação como serviço do Windows, atualização automática ou confirmação automática de furto.
+Esta versão possui envio opcional para Telegram após configuração técnica. Ainda não possui processamento em nuvem, autenticação de usuários no painel, instalação como serviço do Windows, atualização automática ou confirmação automática de furto.
 
 12. SUPORTE PARA TESTE
 
-Ao relatar um problema, informe o tipo da fonte, marca e modelo da câmera ou NVR, mensagem exibida, se a fonte funciona em outro aplicativo e o horário aproximado do problema. Se necessário, envie um trecho de `core.log` ou `configurator.log`, removendo senhas, URLs públicas e dados de acesso.
+Ao relatar um problema, informe o tipo da fonte, marca e modelo da câmera ou NVR, mensagem exibida, se a fonte funciona em outro aplicativo e o horário aproximado do problema. Se necessário, envie um trecho do arquivo diário `core\logs\core-*.log` ou `core\logs\configurator-*.log`, conferindo antes se não há senhas, URLs públicas ou dados de acesso.

@@ -9,12 +9,25 @@ import zipfile
 from pathlib import Path
 
 
+
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from integrations.mediamtx_distribution import ensure_mediamtx  # noqa: E402
 CUSTOMER_DOCS = ROOT / "docs" / "cliente"
 DIST = ROOT / "dist"
 WORK = ROOT / ".release-work"
 PYINSTALLER = Path(sys.executable).with_name("pyinstaller.exe")
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def clean_work_directory() -> None:
+    """Remove only the temporary build directory owned by this repository."""
+    root = ROOT.resolve()
+    target = WORK.resolve()
+    if target.parent != root or target.name != ".release-work":
+        raise RuntimeError(f"Diretório temporário de build inválido: {target}")
+    if target.exists():
+        shutil.rmtree(target)
 
 
 def render_progress(percent: float, label: str) -> None:
@@ -130,6 +143,7 @@ def copy_manual(package: Path, archive_name: str, launcher_name: str) -> None:
             manual,
             count=1,
         )
+    manual = manual.replace(" (manual em preparação; a build ainda não foi gerada)", "")
     manual = re.sub(
         r"VigilAI-(?:Alpha|alpha)-\d+\.\d+\.\d+(?:-single)?\.zip",
         archive_name,
@@ -177,6 +191,10 @@ def main() -> None:
         )
     for required in (
         ROOT / "models" / "yolov8n.pt",
+        ROOT / "models" / "person-reidentification-retail-0287.xml",
+        ROOT / "models" / "person-reidentification-retail-0287.bin",
+        ROOT / "models" / "LICENSE-open-model-zoo.txt",
+        ROOT / "models" / "README.md",
         ROOT / "config" / "config.template.yaml",
         CUSTOMER_DOCS / "LEIA-ME.txt",
         CUSTOMER_DOCS / "NOTAS-DA-VERSAO.txt",
@@ -189,14 +207,19 @@ def main() -> None:
     archive_name = f"{package_stem}.zip"
     archive = DIST / archive_name
     package = WORK / f"{package_stem}-package"
-    if WORK.exists():
-        shutil.rmtree(WORK)
+    receiver_binary = ensure_mediamtx(ROOT / "state" / "mediamtx", ROOT / "state")
+    clean_work_directory()
     WORK.mkdir()
     DIST.mkdir(exist_ok=True)
     try:
         launcher = build(launcher_name.removesuffix(".exe"), "launcher.py", 0, 30)
-        configurator = build("VigilAI-Config", "setup_server.py", 30, 55)
-        core = build("VigilAI-Core", "app.py", 55, 85, "--collect-all", "torchvision")
+        configurator = build("VigilAI-Config", "setup_server.py", 30, 55,
+                             "--add-data", f"{ROOT / 'ui' / 'rtmp_setup.js'};ui",
+                             "--add-data", f"{ROOT / 'ui' / 'telegram_setup.js'};ui",
+                             "--add-data", f"{ROOT / 'ui' / 'favicon.svg'};ui",
+                             "--add-data", f"{ROOT / 'ui' / 'configurator_ui.css'};ui",
+                             "--add-data", f"{ROOT / 'ui' / 'configurator_ui.js'};ui")
+        core = build("VigilAI-Core", "app.py", 55, 85, "--collect-all", "torchvision", "--collect-all", "openvino")
 
         (package / "configurator").mkdir(parents=True)
         (package / "core" / "config").mkdir(parents=True)
@@ -204,11 +227,18 @@ def main() -> None:
         shutil.copy2(launcher, package / launcher.name)
         shutil.copy2(configurator, package / "configurator" / configurator.name)
         shutil.copy2(core, package / "core" / core.name)
+        shutil.copy2(receiver_binary, package / "configurator" / "mediamtx.exe")
+        shutil.copy2(ROOT / "state" / "mediamtx" / "LICENSE-MediaMTX.txt", package / "configurator" / "LICENSE-MediaMTX.txt")
         # A build must always start clean. The developer's runtime
         # config/config.yaml can contain real cameras and credentials, so it
         # is never copied into a customer package.
         shutil.copy2(ROOT / "config" / "config.template.yaml", package / "core" / "config" / "config.yaml")
         shutil.copy2(ROOT / "models" / "yolov8n.pt", package / "core" / "models" / "yolov8n.pt")
+        for suffix in ("xml", "bin"):
+            model_file = ROOT / "models" / f"person-reidentification-retail-0287.{suffix}"
+            shutil.copy2(model_file, package / "core" / "models" / model_file.name)
+        for notice in ("LICENSE-open-model-zoo.txt", "README.md"):
+            shutil.copy2(ROOT / "models" / notice, package / "core" / "models" / notice)
         copy_manual(package, archive_name, launcher_name)
         copy_release_notes(package, archive_name)
 
@@ -223,7 +253,7 @@ def main() -> None:
         finish_progress()
         print(f"Arquivo gerado: {archive}")
     finally:
-        shutil.rmtree(WORK, ignore_errors=True)
+        clean_work_directory()
 
 
 if __name__ == "__main__":

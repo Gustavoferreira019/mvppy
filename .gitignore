@@ -10,6 +10,9 @@ __pycache__/
 venv/
 venv*/
 .venv/
+.env
+.env.*
+!.env.example
 
 # Build e distribuição gerados localmente
 build/
@@ -19,12 +22,16 @@ dist/
 *.zip
 
 # Estado e dados gerados durante a execução
+config/config.yaml
 runtime_status.json
 runtime_display.json
 runtime_previews/
+state/
 events/clips/
 events/*.json
 *.log
+*.log.*
+logs/
 videos/
 
 # Arquivos temporários de IDE/editores
