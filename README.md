@@ -1,8 +1,10 @@
-# VIGIL.AI — Alpha 0.3.2
+# VIGIL.AI — Alpha 0.3.3
 
-VIGIL.AI é um protótipo de vigilância inteligente para executar localmente, receber vídeo de câmeras, detectar pessoas e objetos configurados em áreas nomeadas e salvar clipes originais e analisados do evento. Esta documentação descreve o estado da versão Alpha para desenvolvedores e para quem precisa preparar uma instalação de teste.
+VIGIL.AI é um protótipo de vigilância inteligente para executar localmente, receber vídeo de câmeras, detectar pessoas e objetos configurados em áreas nomeadas e salvar clipes de eventos com metadados de análise. Esta documentação descreve o estado da versão Alpha para desenvolvedores e para quem precisa preparar uma instalação de teste.
 
 Para discutir o comportamento do produto e as decisões pendentes com os sócios, consulte as [regras de negócio da Alpha 0.3.2](docs/negocio/REGRAS-DE-NEGOCIO-ALPHA-0.3.2.md).
+
+Para medir tamanho e fidelidade de vídeo sem alterar o gravador, use o [benchmark de compressão](docs/desenvolvimento/BENCHMARK-COMPRESSAO.md).
 
 ## O que existe nesta versão
 
@@ -35,11 +37,11 @@ O modelo OpenVINO `person-reidentification-retail-0287` extrai uma descrição v
 
 `events/visit_rules.py` acumula o tempo observado no tipo **Caixa** por item, reiniciando a contagem para um novo item. Quando a pessoa deixa a área **Saída** e não reaparece por 3 segundos, o motor pode abrir um caso se o item ainda estiver associado a ela e não houver passagem observada no caixa, o tempo observado for menor que `pilot.minimum_checkout_seconds` ou houver hipótese de ocultação. Um caso é sempre **possível ocorrência para revisão**, nunca confirmação de furto. A câmera de saída precisa continuar conectada; o desaparecimento da imagem não prova que a pessoa cruzou a porta.
 
-`recording/continuous.py` mantém um buffer temporário por câmera a no máximo 5 fps e 960×540, em segmentos de até 10 segundos e por até 15 minutos (`pilot.continuous_fps`, `buffer_max_size`, `segment_seconds`, `retention_seconds`). Quando a saída abre um caso, `recording/cases.py` cria **um clipe centrado no instante da saída observada**. A duração padrão é 30 segundos: 15 antes e 15 depois. O configurador permite ajustar a duração total de 2 a 60 segundos por câmera; `pilot.evidence_clip_seconds` define o padrão para câmeras novas. A metade posterior é aguardada sem bloquear o monitoramento, e o caso pendente é persistido para sobreviver a reinícios. O sistema copia apenas os segmentos necessários ao clipe. Se faltarem quadros no começo ou no fim, o intervalo é encurtado e a lacuna é registrada em `caso.json`; quadros pretos indicam uma câmera sem imagem durante um trecho disponível em outra. O caso fica em `events/clips/cases/C-.../` com `caso.json`, `originais/` e `evidencia.mp4`. Este clipe **não é a visita completa**. Casos salvos ainda não têm expiração automática e precisam de uma política de retenção antes do piloto em nuvem.
+`recording/continuous.py` mantém um buffer temporário por câmera na resolução recebida e com até 30 fps efetivos, em segmentos H.264 de até 10 segundos e por até 15 minutos (`pilot.segment_seconds`, `retention_seconds`). `recording/video_writer.py` usa o FFmpeg do pacote `imageio-ffmpeg` com x264 CRF 20 e preset `veryfast`; a captura ainda passa por JPEG antes da gravação, portanto há recompressão e possível perda de detalhes. O vídeo final usa a cadência observada, limitada a 30 fps, e a resolução recebida; não amplia artificialmente a imagem. Quando a saída abre um caso, `recording/cases.py` cria **um clipe centrado no instante da saída observada**. A duração padrão solicitada é 30 segundos: 15 antes e 15 depois. O configurador permite ajustar a duração total de 2 a 60 segundos por câmera. A metade posterior é aguardada sem bloquear o monitoramento, e o caso pendente é persistido para sobreviver a reinícios. O sistema preserva apenas os segmentos necessários ao clipe. Se faltar imagem, o intervalo indisponível fica registrado em `caso.json` (`evidence_gaps`). O caso fica em `events/clips/cases/C-.../` com `caso.json`, `originais/` e `evidencia.mp4`. Este clipe **não é a visita completa**.
 
 No pacote Windows, esse diretório fica dentro de `core/events/clips`; em desenvolvimento, fica em `events/clips` na raiz do projeto. Clipes comuns, segmentos temporários e casos usam a mesma raiz absoluta definida por `recording.output_dir`.
 
-O painel tem **Revisar ocorrências** em `/cases`: mostra indícios, status do vídeo, botão de download e classificação manual **Possível furto**, **Alarme falso** ou **Inconclusivo**. A decisão é gravada em `revisao.json` sem alterar o caso produzido pelo algoritmo.
+O painel tem **Revisar ocorrências** em `/cases`: mostra indícios, estado do vídeo, download do clipe, exportação completa sob demanda, preservação e exclusão manual. A classificação humana pode ser **Possível furto**, **Furto confirmado pelo revisor**, **Alarme falso** ou **Inconclusivo**; ela fica em `revisao.json` sem alterar o caso produzido pelo algoritmo. `recording/review.py` aplica a retenção ao iniciar o núcleo e depois a cada hora: 7 dias após classificar alarme falso, 90 dias após confirmar furto, 30 dias após o evento para os demais. `pilot.case_retention_days` ajusta os prazos. Casos preservados manualmente e casos com envio ao Telegram ainda pendente não expiram. Incidentes comuns por área expiram após `recording.incident_retention_days` (30 dias por padrão). A exclusão manual cancela envios ainda pendentes, mas uma requisição já em andamento pode chegar ao Telegram; mensagens já entregues e gravações do DVR/NVR permanecem. A exportação ZIP contém `evidencia.mp4`, segmentos originais do caso, JSONs, `RESUMO.txt` e `manifesto.json` com SHA-256. Os hashes verificam alterações posteriores à exportação e não autenticam a origem do vídeo.
 
 O envio ao Telegram é opcional e começa desligado. Para o piloto, cada instalação usa **um bot próprio e um grupo privado do cliente**; o número de telefone não é um destino da API. Crie o bot com o BotFather e forneça o token a **ambos os processos** por meio da variável de ambiente `VIGILAI_TELEGRAM_BOT_TOKEN` antes de iniciar o launcher. Por exemplo, no PowerShell que iniciará o programa: `$env:VIGILAI_TELEGRAM_BOT_TOKEN = 'token-do-bot'`. O token não deve ser colocado no YAML ou versionado. Na aba **Telegram**, gere um código, adicione o bot ao grupo, envie o comando mostrado (`/vincular@NomeDoBot CODIGO`) dentro desse grupo e clique em **Verificar grupo**. O painel valida o token, confirma que o bot consegue escrever no grupo e grava apenas `chat_id` e nome do grupo em `config/config.yaml`; **Enviar mensagem de teste** confirma o destino. Desvincular limpa o destino e desativa os avisos. O bot deve ser exclusivo desta instalação: `getUpdates` é usado para localizar o comando, portanto várias instalações compartilhando o mesmo token podem disputar mensagens. Em nuvem, injete o token pelo gerenciador de segredos do ambiente; uma instância central multicliente exigirá roteamento e isolamento próprios.
 
@@ -49,7 +51,7 @@ O sistema manda um aviso ao abrir o caso e, após gravar a metade posterior, env
 
 Com o Telegram habilitado, `capture/health.py` observa cada câmera ativa. Se ela permanecer sem quadros por `pilot.camera_offline_alert_seconds` (padrão: 30 s), enfileira um aviso de indisponibilidade; quando os quadros retornam, enfileira um aviso de recuperação. Uma queda curta não gera mensagem. O estado da queda fica em `state/camera_health.json`, para evitar repetir avisos após reiniciar o núcleo. A recuperação aguarda o envio do aviso de queda na fila. O estado por câmera aparece em `runtime_status.json`, em `capture_states` e `camera_outages`. Sem Telegram configurado, o monitoramento continua, mas não são enviados avisos externos.
 
-Fontes RTSP/RTMP rodam em `capture/worker.py`, num processo isolado por câmera. O núcleo recebe quadros JPEG pelo pipe, limita o envio a `capture.connection.network_worker_fps` (padrão: 10) e encerra apenas o leitor da fonte se ele parar de responder. Depois, usa a reconexão progressiva já configurada. Isso contém travamentos do `VideoCapture` de rede, mas acrescenta compressão JPEG e custo de CPU; medir qualidade e capacidade com as câmeras reais do piloto. Perda de uma câmera de saída não é interpretada como saída de pessoa.
+Fontes RTSP/RTMP rodam em `capture/worker.py`, num processo isolado por câmera. O núcleo recebe quadros JPEG pelo pipe com o horário de captura e aceita até 30 quadros por segundo, respeitando o que a câmera entrega. Se o leitor parar de responder, apenas ele é encerrado e inicia-se a reconexão progressiva. A conversão para JPEG ainda acrescenta perda de compressão e custo de CPU; medir qualidade e capacidade com as câmeras reais do piloto. Perda de uma câmera de saída não é interpretada como saída de pessoa. A captura mantém uma fila limitada a 60 quadros compactados por câmera, que o núcleo esvazia em ordem para alimentar os gravadores; a inferência continua usando somente o quadro mais recente. Se o processamento ficar atrasado por mais tempo do que a fila suporta, quadros são descartados com aviso no log e contador `recording_frames_dropped` no estado da câmera. O gravador usa a cadência observada dos quadros para reproduzir trechos regulares na velocidade certa. Quadros perdidos geram um corte e um intervalo documentado, sem interpolação ou congelamento artificial.
 
 O launcher reinicia o núcleo quando ele encerra inesperadamente, até cinco vezes em cinco minutos. Os logs removem URLs de rede e credenciais; testes de conexão enviam os dados por POST, e a prévia usa ID da câmera ou autorização temporária. `config/config.yaml` é local e ignorado pelo Git; se ele não existir, o programa o cria a partir de `config/config.template.yaml` sem substituir configurações salvas. O YAML local ainda contém credenciais em texto simples, então seu acesso no sistema operacional deve ser restrito.
 
@@ -169,12 +171,11 @@ Quando o centro da caixa de uma detecção selecionada entra em uma área, o mot
 Por padrão, os arquivos são gravados em `events/clips/<camera>/`:
 
 - `incidents/event_YYYYMMDD_HHMMSS_microssegundos/original.mp4`: clipe original.
-- `incidents/event_YYYYMMDD_HHMMSS_microssegundos/analise.mp4`: cópia com caixas, classes e áreas desenhadas.
 - `incidents/event_YYYYMMDD_HHMMSS_microssegundos/evento.json`: metadados e linha do tempo do incidente.
 - `<nome-da-area>/area.json`: metadados de cada área configurada.
 - `<nome-da-area>/event_....json`: referência pesquisável para cada incidente que tocou a área.
 
-Um incidente que passa por várias áreas mantém um único par de vídeos. Cada área configurada recebe uma pasta diretamente dentro da câmera, com o nome usado no painel. Se houver nomes repetidos, o ID é acrescentado apenas nesses casos. Essas pastas armazenam referências JSON para consulta, sem duplicar arquivos de vídeo.
+Um incidente que passa por várias áreas mantém um único vídeo original H.264. Os eventos e as áreas permanecem nos metadados, mas as caixas de cada quadro não são persistidas; ainda não é possível reconstruir fielmente o antigo vídeo de análise. Cada área configurada recebe uma pasta diretamente dentro da câmera, com o nome usado no painel. Se houver nomes repetidos, o ID é acrescentado apenas nesses casos. Essas pastas armazenam referências JSON para consulta, sem duplicar arquivos de vídeo.
 
 ## Configuração YAML
 
@@ -189,7 +190,6 @@ capture:
     reconnect_initial_seconds: 2
     reconnect_max_seconds: 30
     reconnect_stable_seconds: 60
-    network_worker_fps: 10
   cameras:
     - id: entrada
       name: Entrada
@@ -261,6 +261,8 @@ Não inclua ambiente virtual, clipes, estados de execução, caches, builds ou c
 ## Build para distribuição
 
 O build depende do PyInstaller e das dependências instaladas no ambiente virtual. Os arquivos `.spec`, `build/`, `dist/` e `.release-work/` são saídas locais e estão ignorados no Git. Gere uma build somente quando houver uma versão para entregar:
+
+**Licenciamento do codificador:** `imageio-ffmpeg` inclui um executável FFmpeg com `--enable-gpl --enable-version3` e `libx264`. A licença BSD do wrapper Python não cobre esse executável. Antes de distribuir comercialmente um pacote com ele, verifique os avisos, licenças e disponibilização do código-fonte correspondente conforme as [orientações do FFmpeg](https://ffmpeg.org/legal.html). Esta alteração ainda não foi validada em uma build comercial. Consulte [CODIFICADOR-H264.md](docs/desenvolvimento/CODIFICADOR-H264.md).
 
 ```powershell
 .\scripts\build-release.ps1 --name alpha-0.3.2

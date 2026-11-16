@@ -1,5 +1,5 @@
 VIGIL.AI — MANUAL DO USUÁRIO
-Versão Alpha 0.3.2
+Versão Alpha 0.3.3
 
 1. SOBRE O VIGIL.AI
 
@@ -116,9 +116,9 @@ Os tipos servem para organizar e identificar as áreas na prévia:
 
 Os tipos identificam e colorem as áreas na prévia. **Produtos**, **Caixa** e **Saída** também alimentam as regras experimentais de possíveis ocorrências. Configure a área Produtos sobre o expositor, Caixa sobre o lugar onde a pessoa permanece ao pagar e Saída sobre a passagem final. Entrada e Área de interesse ajudam a descrever o percurso e registrar eventos comuns.
 
-Para trabalhar com mais de uma área, clique em **Adicionar outra área**. Selecione a etiqueta da área para editar seus dados. Use **Excluir área selecionada** para removê-la. A câmera precisa manter pelo menos uma área monitorada. Depois de salvar, as áreas aparecem também na janela de monitoramento e no vídeo de análise.
+Para trabalhar com mais de uma área, clique em **Adicionar outra área**. Selecione a etiqueta da área para editar seus dados. Use **Excluir área selecionada** para removê-la. A câmera precisa manter pelo menos uma área monitorada. Depois de salvar, as áreas aparecem na janela de monitoramento. O MP4 salvo atualmente não mostra essas marcações.
 
-As caixas coloridas do vídeo identificam o que o modelo encontrou. A confiança é uma estimativa do modelo, não uma confirmação de furto.
+As caixas coloridas da janela de monitoramento identificam o que o modelo encontrou. A confiança é uma estimativa do modelo, não uma confirmação de furto. As caixas de cada quadro não são guardadas para reprodução posterior.
 
 7.3. EXEMPLO: ENTRADA, PRODUTOS E SAÍDA
 
@@ -143,12 +143,11 @@ No pacote Windows, procure essa pasta dentro de `core\\events\\clips\\`. Na exec
 Dentro dessa pasta:
 
 - `incidents\\event_...\\original.mp4`: vídeo original do incidente;
-- `incidents\\event_...\\analise.mp4`: vídeo com caixas, classes e áreas desenhadas;
 - `incidents\\event_...\\evento.json`: linha do tempo, áreas, horário, confiança e caminhos dos arquivos;
 - `Varanda\\area.json`: dados da área configurada chamada `Varanda`;
 - `Varanda\\event_....json`: referência para cada incidente que passou por `Varanda`.
 
-Cada área configurada recebe sua própria pasta, usando o nome dado no painel. Por exemplo, áreas chamadas `Varanda`, `Backyard` e `Corredor` criam três pastas diferentes. Somente se duas áreas receberem o mesmo nome o sistema acrescenta o ID para evitar conflito. Os vídeos ficam guardados uma única vez na pasta do incidente. As pastas de área contêm referências leves para consultar todos os incidentes relacionados àquela área, sem duplicar vídeos no disco.
+Cada área configurada recebe sua própria pasta, usando o nome dado no painel. Os vídeos ficam guardados uma única vez na pasta do incidente, em MP4/H.264. Os eventos e as áreas ficam descritos nos metadados; as caixas de cada quadro não são preservadas. Incidentes comuns são removidos após 30 dias, salvo ajuste técnico.
 
 Os arquivos são salvos no computador que executa o VIGIL.AI. Garanta espaço livre suficiente em disco. O programa precisa estar aberto para detectar movimentos e gerar novos eventos.
 
@@ -158,9 +157,9 @@ Quando as áreas Produtos, Caixa e Saída estão configuradas, o piloto tenta as
 
 Ao observar uma pessoa com um item associado deixando a área Saída, o VIGIL.AI aguarda alguns segundos para verificar se ela reaparece. Se não houver passagem observada no Caixa, se o tempo observado com aquele item no Caixa for inferior ao limite configurado ou houver indício de ocultação, cria uma **possível ocorrência para revisão**. Passar pelo Caixa não comprova pagamento. Sair da imagem também não comprova que a pessoa deixou o comércio; por isso toda ocorrência precisa ser conferida por alguém.
 
-Abra **Revisar ocorrências** no topo do painel. Cada cartão mostra os indícios e o estado da montagem do vídeo. Quando o vídeo estiver pronto, use **Baixar clipe da ocorrência**. Por padrão, ele mostra 15 segundos antes e 15 segundos depois da saída observada que gerou o caso. Na edição da câmera, o técnico pode alterar a duração total entre 2 e 60 segundos; o programa divide o valor igualmente antes e depois. Se a gravação disponível for menor, o clipe será encurtado e o painel mostrará a falta de imagem. O vídeo não mostra a visita inteira. Depois da análise, classifique como **Possível furto**, **Alarme falso** ou **Inconclusivo** e acrescente uma observação. Se o clipe for insuficiente, use **Inconclusivo**. Essa classificação fica salva para consulta; ela não treina o modelo automaticamente.
+Abra **Revisar ocorrências** no topo do painel. **Baixar clipe da ocorrência** salva o MP4; **Exportar caso completo** gera um ZIP com vídeo, segmentos usados, JSONs, resumo e hashes SHA-256. Os hashes ajudam a detectar alterações feitas após a exportação, sem certificar a origem da câmera. O clipe padrão mostra 15 segundos antes e 15 depois da saída observada e não representa a visita completa. A duração é configurável de 2 a 60 segundos por câmera. Classifique como **Possível furto**, **Furto confirmado pelo revisor**, **Alarme falso** ou **Inconclusivo**. A decisão humana não treina o modelo automaticamente.
 
-As ocorrências ficam em `core\\events\\clips\\cases\\C-...\\` no pacote Windows, no computador que executa o programa. A pasta contém `caso.json`, `revisao.json` após a classificação, os segmentos usados e `evidencia.mp4` quando a montagem termina. O programa mantém um buffer temporário reduzido por até 15 minutos, salvo ajuste técnico; casos gerados preservam cópias apenas dos segmentos próximos aos momentos escolhidos. Se um momento ocorrer antes desse período ou houver falha de câmera, a evidência terá lacunas. Os casos salvos permanecem no disco até serem removidos por um responsável. O monitoramento e a gravação funcionam somente enquanto o programa principal estiver aberto.
+As ocorrências ficam em core\events\clips\cases\C-... no pacote Windows. Cada caso contém caso.json, revisao.json após classificação, segmentos usados e evidencia.mp4. O buffer temporário mantém até 15 minutos por câmera. Casos não revisados, possíveis furtos e inconclusivos são apagados após 30 dias do evento; alarmes falsos, 7 dias após a revisão; furtos confirmados pelo revisor, 90 dias após a revisão. O técnico pode ajustar esses prazos. **Preservar caso** suspende a exclusão automática. A lixeira exclui qualquer caso localmente após confirmação, inclusive os preservados. A exclusão não apaga gravações do DVR/NVR nem mensagens já entregues ao Telegram.
 
 Um técnico pode ativar o envio opcional ao Telegram. Crie um grupo privado somente para as pessoas autorizadas a receber as imagens deste comércio e adicione o bot indicado pelo técnico. No painel, abra a aba **Telegram**. O técnico gera um código temporário, você envia o comando mostrado no próprio grupo e ele clica em **Verificar grupo**. Uma mensagem confirma que este grupo foi vinculado. Use **Enviar mensagem de teste** para conferir o destino. Não é necessário informar seu número de telefone ao VIGIL.AI. Cada instalação do piloto atende um cliente e um grupo por vez; para trocar o grupo, faça um novo vínculo.
 

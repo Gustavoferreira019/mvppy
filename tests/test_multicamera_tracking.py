@@ -92,10 +92,8 @@ class MultiCameraTrackingTests(unittest.TestCase):
             recorder = EventRecorder(output_dir="unused-test-output", fps=1)
         frame = np.zeros((20, 20, 3), dtype=np.uint8)
         recorder.buffer.append(frame)
-        recorder.annotated_buffer.append(frame)
         recorder.reset_source()
         self.assertEqual(0, len(recorder.buffer))
-        self.assertEqual(0, len(recorder.annotated_buffer))
 
 
 if __name__ == "__main__":

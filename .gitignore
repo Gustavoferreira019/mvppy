@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+tests/tmp*/
+tests/_*/
 
 # Ambientes virtuais
 venv/

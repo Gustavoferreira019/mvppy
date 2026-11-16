@@ -1,8 +1,10 @@
 from http.server import ThreadingHTTPServer
+import io
 import json
 from pathlib import Path
 import threading
 import unittest
+import zipfile
 from unittest.mock import patch
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -59,3 +61,50 @@ class SetupCasesHTTPTests(unittest.TestCase):
                 child.unlink()
             folder.rmdir()
             root.rmdir()
+
+    def test_export_preserve_and_delete_actions(self):
+        base_dir = Path(__file__).resolve().parent / f"_http_lifecycle_{uuid4().hex[:8]}"
+        cases_dir = base_dir / "cases"
+        case_id = "C-ABCDEF123456"
+        folder = cases_dir / safe_name(case_id)
+        folder.mkdir(parents=True)
+        (folder / "caso.json").write_text(
+            json.dumps({"case_id": case_id, "ended_at": 123.0, "video_status": "ready"}),
+            encoding="utf-8",
+        )
+        (folder / "evidencia.mp4").write_bytes(b"video")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SetupHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch("setup_server.case_directory", return_value=cases_dir), patch("setup_server.ROOT", base_dir):
+                url = f"http://127.0.0.1:{server.server_port}"
+                with urlopen(url + "/cases", timeout=5) as response:
+                    page = response.read().decode("utf-8")
+                self.assertIn("Exportar caso completo", page)
+                self.assertIn("Excluir ocorrência", page)
+                with urlopen(url + "/cases/export?id=" + case_id, timeout=5) as response:
+                    archive_bytes = response.read()
+                with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+                    self.assertEqual(b"video", archive.read("evidencia.mp4"))
+                body = urlencode({"case_id": case_id, "preserved": "1"}).encode()
+                with urlopen(Request(url + "/cases/preserve", data=body, method="POST"), timeout=5):
+                    pass
+                self.assertTrue(json.loads((folder / "revisao.json").read_text(encoding="utf-8"))["preserved"])
+                body = urlencode({"case_id": case_id, "confirm": case_id}).encode()
+                with urlopen(Request(url + "/cases/delete", data=body, method="POST"), timeout=5):
+                    pass
+                self.assertFalse(folder.exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            tests_root = Path(__file__).resolve().parent
+            if not base_dir.resolve().is_relative_to(tests_root):
+                raise RuntimeError("Diretório de teste fora do workspace")
+            for item in sorted(base_dir.rglob("*"), key=lambda path: len(path.parts), reverse=True):
+                if item.is_file():
+                    item.unlink()
+                else:
+                    item.rmdir()
+            base_dir.rmdir()

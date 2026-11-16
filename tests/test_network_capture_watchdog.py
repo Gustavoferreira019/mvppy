@@ -17,6 +17,34 @@ from capture.worker import report_failure
 
 
 class NetworkCaptureWatchdogTests(unittest.TestCase):
+    def test_recording_queue_keeps_intermediate_network_frames(self):
+        ok, encoded = cv2.imencode(".jpg", np.zeros((16, 16, 3), dtype=np.uint8))
+        self.assertTrue(ok)
+        image = base64.b64encode(encoded.tobytes()).decode("ascii")
+        script = (
+            "import base64,struct,sys,time;"
+            "sys.stdin.buffer.readline();"
+            f"data=base64.b64decode('{image}');"
+            "start=time.time();"
+            "packets=b''.join(len(data).to_bytes(4,'big')+struct.pack('!d',start+i*0.05)+data for i in range(20));"
+            "sys.stdout.buffer.write(packets);sys.stdout.buffer.flush();time.sleep(10)"
+        )
+        with patch.object(Capture, "_worker_command", return_value=[sys.executable, "-c", script]):
+            capture = Capture("rtsp://example.invalid/live", connection={"reconnect_initial_seconds": 10})
+            try:
+                deadline = time.monotonic() + 5
+                while capture.read()[0] < 20 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                frames = capture.drain_recording_frames()
+                self.assertEqual(list(range(1, 21)), [item[0] for item in frames])
+                self.assertEqual({1}, {item[3] for item in frames})
+                self.assertEqual([round(i * 0.05, 2) for i in range(20)],
+                                 [round(item[2] - frames[0][2], 2) for item in frames])
+                self.assertEqual(0, capture.status()["recording_frames_dropped"])
+                self.assertEqual([], capture.drain_recording_frames())
+            finally:
+                capture.release()
+
     def test_worker_reports_only_error_code_and_exception_type(self):
         output = io.BytesIO()
         with patch("capture.worker.sys.stdout", SimpleNamespace(buffer=output)):
@@ -76,10 +104,10 @@ class NetworkCaptureWatchdogTests(unittest.TestCase):
         self.assertTrue(ok)
         frame = base64.b64encode(encoded.tobytes()).decode("ascii")
         script = (
-            "import base64,sys,time;"
+            "import base64,struct,sys,time;"
             "sys.stdin.buffer.readline();"
             f"data=base64.b64decode('{frame}');"
-            "sys.stdout.buffer.write(len(data).to_bytes(4,'big')+data);"
+            "sys.stdout.buffer.write(len(data).to_bytes(4,'big')+struct.pack('!d',time.time())+data);"
             "sys.stdout.buffer.flush();"
             "time.sleep(60)"
         )
@@ -95,6 +123,10 @@ class NetworkCaptureWatchdogTests(unittest.TestCase):
                 while capture.read()[0] == 0 and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertGreater(capture.read()[0], 0, "O leitor não entregou o primeiro quadro")
+                frame_id, image, captured_at = capture.read_packet()
+                self.assertGreater(frame_id, 0)
+                self.assertEqual((16, 16), image.shape[:2])
+                self.assertLess(abs(time.time() - captured_at), 5)
 
                 while capture.status()["reconnect_attempt"] == 0 and time.monotonic() < deadline:
                     time.sleep(0.02)

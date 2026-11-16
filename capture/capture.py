@@ -1,6 +1,9 @@
 import os
 import json
+import math
 import re
+import struct
+from collections import deque
 from pathlib import Path
 import subprocess
 import sys
@@ -27,7 +30,7 @@ DEFAULT_CONNECTION_POLICY = {
     "reconnect_max_seconds": 30.0,
     "reconnect_stable_seconds": 60.0,
     "webcam_retry_seconds": 10.0,
-    "network_worker_fps": 10.0,
+    "network_worker_fps": 30.0,
 }
 
 MAX_FRAME_BYTES = 20 * 1024 * 1024
@@ -69,6 +72,9 @@ class Capture:
         self.frame = None
         self.frame_id = 0
         self._last_id = 0
+        self._recording_queue = deque(maxlen=60)
+        self.recording_frames_dropped = 0
+        self._last_drop_log_at = 0.0
         self.running = True
         self.lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -79,6 +85,7 @@ class Capture:
         self.connected_at = None
         self.connection_generation = 0
         self.last_frame_at = None
+        self.frame_captured_at = None
         self.next_retry_at = None
         self.reconnect_attempt = 0
         self._worker_process = None
@@ -117,9 +124,9 @@ class Capture:
         self.webcam_retry_seconds = _positive_number(
             values, "webcam_retry_seconds", DEFAULT_CONNECTION_POLICY["webcam_retry_seconds"]
         )
-        self.network_worker_fps = _positive_number(
-            values, "network_worker_fps", DEFAULT_CONNECTION_POLICY["network_worker_fps"]
-        )
+        # Older installations capped capture at 10 or 20 FPS. The camera's
+        # actual cadence determines how many frames are delivered, up to 30.
+        self.network_worker_fps = 30.0
         if self.reconnect_attempt == 0:
             self._retry_delay = self.reconnect_initial_seconds
         else:
@@ -129,16 +136,29 @@ class Capture:
         safe_release(self.cap, self.source, self.backend or "captura")
         self.cap = None
 
-    def _mark_connected(self, first_frame):
+    def _queue_frame_locked(self, frame, encoded, captured_at):
+        if len(self._recording_queue) == self._recording_queue.maxlen:
+            self.recording_frames_dropped += 1
+            if time.monotonic() - self._last_drop_log_at >= 60:
+                LOGGER.warning("camera=%s gravação atrasada: quadros descartados=%d",
+                               self.camera_name, self.recording_frames_dropped)
+                self._last_drop_log_at = time.monotonic()
+        payload = encoded if encoded is not None else frame.copy()
+        self._recording_queue.append((self.frame_id, payload, captured_at, self.connection_generation))
+
+    def _mark_connected(self, first_frame, encoded=None, captured_at=None):
         now = time.monotonic()
         attempts = self.reconnect_attempt
         with self.lock:
+            self._recording_queue.clear()
             self.frame = first_frame
             self.frame_id += 1
             self.connection_state = "connected"
             self.connected_at = now
             self.connection_generation += 1
             self.last_frame_at = now
+            self.frame_captured_at = captured_at if captured_at is not None else time.time()
+            self._queue_frame_locked(first_frame, encoded, self.frame_captured_at)
             self.next_retry_at = None
             self.last_error = None
         LOGGER.info("camera=%s estado=conectada tentativas_anteriores=%d",
@@ -149,12 +169,14 @@ class Capture:
             self.reconnect_attempt = 0
             self._retry_delay = self.reconnect_initial_seconds
 
-    def _record_frame(self, frame):
+    def _record_frame(self, frame, encoded=None, captured_at=None):
         now = time.monotonic()
         with self.lock:
             self.frame = frame
             self.frame_id += 1
             self.last_frame_at = now
+            self.frame_captured_at = captured_at if captured_at is not None else time.time()
+            self._queue_frame_locked(frame, encoded, self.frame_captured_at)
             self.connection_state = "connected"
         self._reset_backoff_if_stable(now)
 
@@ -320,6 +342,9 @@ class Capture:
                         raise SourceFailure(code, WORKER_FAILURE_MESSAGES[code])
                     if size < 1 or size > MAX_FRAME_BYTES:
                         raise ValueError("Quadro recebido com tamanho inválido")
+                    captured_at = struct.unpack("!d", _read_exact(process.stdout, 8))[0]
+                    if not math.isfinite(captured_at) or captured_at <= 0:
+                        raise ValueError("Horario do quadro invalido")
                     data = _read_exact(process.stdout, size)
                     frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
                     if frame is None:
@@ -328,9 +353,9 @@ class Capture:
                         self._worker_last_packet_at = time.monotonic()
                         self._worker_had_frame = True
                     if self.connection_state != "connected":
-                        self._mark_connected(frame)
+                        self._mark_connected(frame, encoded=data, captured_at=captured_at)
                     else:
-                        self._record_frame(frame)
+                        self._record_frame(frame, encoded=data, captured_at=captured_at)
             except SourceFailure as failure:
                 error = failure
             except (EOFError, OSError, ValueError) as failure:
@@ -383,16 +408,40 @@ class Capture:
                 "reconnect_attempt": self.reconnect_attempt,
                 "retry_in_seconds": round(retry_in, 1) if retry_in is not None else None,
                 "last_frame_age_seconds": round(now - self.last_frame_at, 1) if self.last_frame_at else None,
+                "recording_queue_frames": len(self._recording_queue),
+                "recording_frames_dropped": self.recording_frames_dropped,
                 "error_code": getattr(error, "code", type(error).__name__) if error else None,
                 "error_message": redact_text(error) if error else None,
             }
 
     def read(self):
         """Retorna (frame_id, frame) mais recente, ou (0, None)."""
+        frame_id, frame, _ = self.read_packet()
+        return frame_id, frame
+
+    def read_packet(self):
+        """Return the latest frame with its acquisition time atomically."""
         with self.lock:
             if self.frame is None:
-                return 0, None
-            return self.frame_id, self.frame.copy()
+                return 0, None, None
+            return self.frame_id, self.frame.copy(), self.frame_captured_at
+
+    def drain_recording_frames(self):
+        """Return all queued frames in capture order, not only the latest one."""
+        with self.lock:
+            pending = list(self._recording_queue)
+            self._recording_queue.clear()
+        frames = []
+        for frame_id, payload, captured_at, generation in pending:
+            if isinstance(payload, bytes):
+                frame = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if frame is None:
+                    LOGGER.warning("camera=%s quadro de gravação inválido: id=%d", self.camera_name, frame_id)
+                    continue
+            else:
+                frame = payload
+            frames.append((frame_id, frame, captured_at, generation))
+        return frames
 
     def __iter__(self):
         return self

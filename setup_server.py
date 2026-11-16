@@ -11,7 +11,9 @@ import json
 import logging
 from pathlib import Path
 import secrets
+import shutil
 import sys
+import tempfile
 import time
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -21,7 +23,8 @@ import yaml
 from config import load_config as load_yaml_config
 from capture.source import SourceFailure, is_network_source, open_source, probe_source as safe_probe_source, safe_release
 from capture.redaction import install_log_redaction, redact_text
-from recording.review import case_directory, case_path, list_cases, review_case
+from recording.review import (case_directory, case_expiry_at, case_path, delete_case, export_case,
+                              list_cases, preserve_case, review_case)
 from integrations.rtmp_ingest import RtmpIngestManager, read_url, suggested_lan_ip, valid_key
 from integrations.telegram_pairing import TelegramPairing, TelegramPairingError, TOKEN_ENV
 from observability.logging_setup import configure_logging
@@ -160,6 +163,8 @@ class SetupHandler(BaseHTTPRequestHandler):
             return self._show_cases()
         if route == "/cases/download":
             return self._download_case()
+        if route == "/cases/export":
+            return self._export_case()
         if urlsplit(self.path).path == "/test":
             query = self._post_values
             source = query.get("source", [""])[0]
@@ -741,18 +746,26 @@ setMonitoringView(false);
                 return self.do_GET()
             finally:
                 del self._post_values
-        if urlsplit(self.path).path == "/cases/review":
+        if route in {"/cases/review", "/cases/preserve", "/cases/delete"}:
+            origin = self.headers.get("Origin", "")
+            if origin and (urlsplit(origin).scheme != "http" or
+                           urlsplit(origin).netloc != self.headers.get("Host", "")):
+                return self._respond("Origem não autorizada.", 403, "text/plain; charset=utf-8")
             length = min(int(self.headers.get("Content-Length", 0)), 4096)
             values = {key: items[0] for key, items in parse_qs(self.rfile.read(length).decode("utf-8")).items()}
             try:
-                review_case(
-                    case_directory(load_config(), ROOT),
-                    values.get("case_id", ""),
-                    values.get("decision", ""),
-                    values.get("note", ""),
-                )
-                LOGGER.info("Caso %s revisado manualmente: %s",
-                            values.get("case_id", ""), values.get("decision", ""))
+                directory = case_directory(load_config(), ROOT)
+                case_id = values.get("case_id", "")
+                if route == "/cases/review":
+                    review_case(directory, case_id, values.get("decision", ""), values.get("note", ""))
+                    LOGGER.info("Caso %s revisado manualmente: %s", case_id, values.get("decision", ""))
+                elif route == "/cases/preserve":
+                    preserve_case(directory, case_id, values.get("preserved") == "1")
+                    LOGGER.info("Preservação do caso %s alterada", case_id)
+                else:
+                    if values.get("confirm") != case_id:
+                        raise ValueError("Confirmação de exclusão inválida")
+                    delete_case(directory, case_id, outbox_path=ROOT / "state" / "telegram-outbox.sqlite3")
             except (ValueError, OSError, json.JSONDecodeError) as error:
                 LOGGER.warning("Revisão de caso rejeitada: %s", error)
                 return self._respond(escape(str(error)), 400, "text/plain; charset=utf-8")
@@ -946,13 +959,23 @@ setMonitoringView(false);
 
     def _show_cases(self):
         try:
-            cases = list_cases(case_directory(load_config(), ROOT))
+            config = load_config()
+            cases = list_cases(case_directory(config, ROOT))
+            retention = (config.get("pilot") or {}).get("case_retention_days")
+            storage = case_directory(config, ROOT).parent
+            usage = shutil.disk_usage(storage if storage.exists() else ROOT)
+            free_percent = 100 * usage.free / usage.total if usage.total else 0
+            storage_notice = (f"<p><b>Espaço livre para gravações:</b> {usage.free / 1024 ** 3:.1f} GiB "
+                              f"({free_percent:.1f}% do disco)."
+                              + (" Atenção: espaço baixo; revise os casos preservados e o armazenamento." if free_percent < 15 else "")
+                              + "</p>")
         except (OSError, ValueError, TypeError):
             LOGGER.exception("Falha ao listar casos")
             return self._respond("Não foi possível consultar as ocorrências.", 500, "text/plain; charset=utf-8")
         cards = []
         status_labels = {"recording": "Gravando clipe", "ready": "Clipe pronto", "processing": "Montando clipe", "failed": "Falha ao montar clipe", "no_video": "Sem vídeo"}
-        decision_labels = {"possible_theft": "Possível furto", "false_alarm": "Alarme falso", "uncertain": "Inconclusivo"}
+        decision_labels = {"possible_theft": "Possível furto", "confirmed_theft": "Furto confirmado pelo revisor",
+                           "false_alarm": "Alarme falso", "uncertain": "Inconclusivo"}
         for case in cases:
             case_id = escape(case["case_id"])
             timestamp = datetime.fromtimestamp(float(case.get("ended_at", 0))).strftime("%d/%m/%Y %H:%M:%S")
@@ -962,8 +985,22 @@ setMonitoringView(false);
             video = ""
             if case.get("video_status") == "ready":
                 video = f"<a class='download' href='/cases/download?id={quote(case_id)}'>Baixar clipe da ocorrência</a>"
+                video += f" <a class='download' href='/cases/export?id={quote(case_id)}'>Exportar caso completo</a>"
             review = case.get("review") or {}
             review_label = decision_labels.get(review.get("decision"), "Aguardando revisão")
+            preserved = bool(review.get("preserved"))
+            deadline = case_expiry_at(case, retention)
+            retention_label = ("Preservação manual: sem exclusão automática" if preserved else
+                               "Exclusão automática prevista: " +
+                               datetime.fromtimestamp(deadline).strftime("%d/%m/%Y") if deadline else
+                               "Retenção indisponível")
+            decisions = (("possible_theft", "Possível furto"), ("false_alarm", "Alarme falso"),
+                         ("uncertain", "Inconclusivo"),
+                         ("confirmed_theft", "Furto confirmado pelo revisor"))
+            decision_options = "".join(
+                f"<option value='{value}'{' selected' if review.get('decision') == value else ''}>{label}</option>"
+                for value, label in decisions
+            )
             missing_count = len(case.get("evidence_missing_events") or [])
             shortened_count = sum(bool(window.get("truncated_before") or window.get("truncated_after"))
                                   for window in case.get("evidence_windows", []))
@@ -975,6 +1012,7 @@ setMonitoringView(false);
             cards.append(
                 f"<article><div class='head'><strong>{case_id}</strong><span>{escape(timestamp)}</span></div>"
                 f"<p>Revisão: <b>{escape(review_label)}</b> · {escape(status_labels.get(case.get('video_status'), 'Sem estado'))}</p>"
+                f"<p>{escape(retention_label)}</p>"
                 f"<p>Indícios: {escape(readable_reasons or 'ver metadados')} · {len(case.get('participants', []))} pessoa(s) associada(s)</p>"
                 f"<p>Associação entre câmeras: {'incerta' if case.get('identity_uncertain') else 'provisória'}. "
                 "A imagem não confirma pagamento nem furto.</p>"
@@ -982,10 +1020,16 @@ setMonitoringView(false);
                 f"{video}"
                 f"<form method='post' action='/cases/review'><input type='hidden' name='case_id' value='{case_id}'>"
                 "<label>Classificação humana <select name='decision' required>"
-                "<option value=''>Selecione</option><option value='possible_theft'>Possível furto</option>"
-                "<option value='false_alarm'>Alarme falso</option><option value='uncertain'>Inconclusivo</option></select></label>"
+                "<option value=''>Selecione</option>"
+                f"{decision_options}</select></label>"
                 f"<label>Observação <textarea name='note' maxlength='1000' rows='2'>{escape(review.get('note', ''))}</textarea></label>"
-                "<button type='submit'>Salvar revisão</button></form></article>"
+                "<button type='submit'>Salvar revisão</button></form>"
+                f"<form method='post' action='/cases/preserve'><input type='hidden' name='case_id' value='{case_id}'>"
+                f"<input type='hidden' name='preserved' value='{'0' if preserved else '1'}'>"
+                f"<button type='submit' class='secondary'>{'Remover preservação' if preserved else 'Preservar caso'}</button></form>"
+                f"<form method='post' action='/cases/delete' onsubmit=\"return confirm('Excluir permanentemente a ocorrência {case_id} e seus vídeos locais?')\">"
+                f"<input type='hidden' name='case_id' value='{case_id}'><input type='hidden' name='confirm' value='{case_id}'>"
+                f"<button type='submit' class='danger' aria-label='Excluir ocorrência {case_id}'>🗑 Excluir ocorrência</button></form></article>"
             )
         content = "".join(cards) or "<p>Nenhuma ocorrência para revisar.</p>"
         page = (
@@ -996,9 +1040,11 @@ setMonitoringView(false);
             ".head{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.download,button{display:inline-block;background:#4169e1;color:white;"
             "border:0;border-radius:8px;padding:10px 14px;text-decoration:none;cursor:pointer;font-weight:600}form{display:grid;gap:12px;margin-top:16px}"
             "label{display:grid;gap:6px}select,textarea{box-sizing:border-box;width:100%;padding:10px;border:1px solid #c9d4e6;border-radius:8px;font:inherit}"
-            "button{justify-self:start}@media(max-width:650px){main{margin:0;border-radius:0;padding:18px}}</style>"
+            "button{justify-self:start}button.secondary{background:#e9efff;color:#3154bd}button.danger{background:#b42318}"
+            "@media(max-width:650px){main{margin:0;border-radius:0;padding:18px}}</style>"
             "<main><a href='/'>← Configuração</a><h1>Ocorrências para revisão</h1>"
             "<p>As regras geram hipóteses. O clipe mostra o intervalo ao redor da saída e pode ter lacunas. Classifique como inconclusivo se não houver imagem suficiente; o sistema não comprova furto ou pagamento.</p>"
+            f"{storage_notice}"
             f"{content}</main></html>"
         )
         return self._respond(page)
@@ -1025,6 +1071,27 @@ setMonitoringView(false);
                     self.wfile.write(block)
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             pass
+
+    def _export_case(self):
+        case_id = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+        try:
+            with tempfile.TemporaryFile() as archive:
+                export_case(case_directory(load_config(), ROOT), case_id, archive)
+                size = archive.tell()
+                archive.seek(0)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="{case_id}-completo.zip"')
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                try:
+                    while block := archive.read(1024 * 1024):
+                        self.wfile.write(block)
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                    pass
+        except (ValueError, OSError, json.JSONDecodeError) as error:
+            LOGGER.warning("Exportação de caso %s indisponível: %s", case_id, error)
+            return self._respond("Exportação indisponível.", 404, "text/plain; charset=utf-8")
 
     def _respond(self, body, status=200, content_type="text/html; charset=utf-8", headers=None):
         data = body.encode("utf-8")

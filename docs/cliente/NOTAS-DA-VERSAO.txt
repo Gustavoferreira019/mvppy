@@ -1,79 +1,41 @@
 VIGIL.AI — NOTAS DA VERSÃO
-Versão Alpha 0.3.2
+Versão Alpha 0.3.3
 
-SOBRE ESTA ATUALIZAÇÃO
+O QUE MUDOU DESDE A 0.3.2
 
-Esta atualização reúne o piloto de ocorrências, o recebimento RTMP, a recuperação de fontes e a revisão dos registros. O pacote inicia sem câmeras cadastradas e preserva os cadastros feitos depois da instalação.
+GRAVAÇÃO E QUALIDADE
 
-AJUSTES DESTA BUILD
+- O gravador passou a respeitar o tempo em que cada quadro foi recebido. A correção evita que um clipe de 30 segundos seja reproduzido em metade desse tempo quando a captura oscila.
+- A gravação preserva a resolução recebida da câmera e usa até 30 quadros por segundo quando a fonte realmente os fornece. Quadros ausentes não são inventados; interrupções da câmera ou da rede ainda podem aparecer no vídeo.
+- O buffer temporário, os incidentes por área e as evidências de casos agora são codificados em MP4/H.264. Em uma amostra local de 30 segundos, o arquivo caiu de 6,36 para 5,25 MiB (17,5%). O resultado depende da câmera e da cena.
+- Incidentes comuns guardam um vídeo original e metadados, sem gerar uma segunda cópia com marcações. A visualização ao vivo continua exibindo as marcações; vídeos históricos ficam sem elas.
+- O buffer temporário mantém até 15 minutos por câmera, em trechos de até 10 segundos. Casos para revisão preservam os trechos necessários à remontagem e o clipe final.
 
-- O cadastro oferece somente câmeras de rede RTSP, câmeras que enviam RTMP e streams RTMP/RTMPS de leitura. Webcam e busca ONVIF não aparecem no painel.
-- O painel organiza cadastro, edição, ocorrências e Telegram em abas. Áreas nomeadas e classes monitoradas são configuradas por câmera.
-- Falhas de câmera, reconexões, gravação e entrega de alertas têm mensagens de diagnóstico com códigos, sem expor credenciais de vídeo nos logs.
-- O manual acompanha o fluxo atual do painel e os arquivos de log do pacote.
+REVISÃO DE OCORRÊNCIAS
 
-FONTES DE VÍDEO
+- A tela Revisar ocorrências permite baixar o clipe e exportar o caso completo em ZIP, com vídeo, trechos originais, metadados, resumo e hashes para conferir alterações após a exportação.
+- É possível classificar um caso como Possível furto, Furto confirmado pelo revisor, Alarme falso ou Inconclusivo. Essa classificação humana não treina o modelo automaticamente.
+- O botão Preservar caso suspende a limpeza automática daquele caso. A lixeira permite excluir manualmente um caso local, inclusive se estiver preservado, após confirmação.
+- A tela mostra o espaço livre em disco e avisa quando restar menos de 15%.
 
-- O cadastro agora aceita a URL de leitura de um stream RTMP ou RTMPS já publicado. O teste só confirma a conexão quando recebe imagem.
-- Fontes RTMP/RTMPS usam as tentativas de reconexão das demais câmeras de rede quando o vídeo cai.
-- A opção ONVIF e a busca automática de dispositivos foram retiradas do configurador. Para equipamentos compatíveis, use o endereço RTSP.
-- Para câmeras que enviam RTMP, o VIGIL.AI gera um endereço exclusivo, recebe o vídeo pelo receptor incluído no pacote Windows e só libera a prévia após receber imagem. O canal salvo é restaurado na próxima abertura e revogado quando a câmera é excluída.
-- A função RTMP personalizado depende do modelo da câmera. A conexão integrada foi validada com um transmissor de teste; modelos Mibo específicos ainda precisam ser testados em equipamento real. O recebimento pela internet exige configuração adicional de rede e proteção da transmissão.
+RETENÇÃO E ESPAÇO
 
-PILOTO DE OCORRÊNCIAS (EM VALIDAÇÃO)
+- Casos não revisados, possíveis furtos e inconclusivos são removidos após 30 dias do evento. Alarmes falsos são removidos 7 dias após a revisão; furtos confirmados pelo revisor, 90 dias após a revisão. Casos preservados ficam fora dessa limpeza.
+- Incidentes comuns por área são removidos após 30 dias. Os prazos podem ser ajustados pelo técnico na configuração.
+- A limpeza automática ocorre enquanto o núcleo do VIGIL.AI está em execução. A exclusão local não apaga gravações do DVR/NVR nem mensagens já enviadas ao Telegram.
 
-- Rastros locais de pessoas podem ser associados entre câmeras por aparência e horário com um ID temporário de visita. Associações ambíguas ficam indicadas como incertas.
-- Áreas do tipo Produtos, Caixa e Saída alimentam hipóteses de retirada, transferência, devolução, tempo observado no caixa e saída. A análise de objetos usa classes genéricas: garrafa, copo, notebook e celular.
-- Casos que atendem aos critérios ficam disponíveis em **Revisar ocorrências**, com um clipe curto sincronizado das câmeras envolvidas e classificação humana como Possível furto, Alarme falso ou Inconclusivo.
-- O envio opcional por Telegram pode transmitir um pré-alerta e, após a montagem, o vídeo resumido para revisão. O limite interno de envio é 8 MB; acima disso, o responsável recebe orientação para consultar o caso no painel.
-- O configurador agora permite vincular um grupo privado do cliente pelo comando temporário mostrado na seção Telegram, enviar uma mensagem de teste e desvincular o grupo. O número de telefone do cliente não é necessário. O token do bot continua sendo configurado pelo técnico fora do YAML.
-- O buffer temporário usa até 960×540 a 5 quadros por segundo, em segmentos de 10 segundos e retenção padrão de 15 minutos. O clipe da ocorrência tem 30 segundos por padrão: 15 antes e 15 depois da saída observada. O configurador permite alterar a duração total de 2 a 60 segundos por câmera. O caso aguarda os segundos posteriores sem interromper o monitoramento; casos pendentes são retomados após reinício. Falta de imagem encurta o clipe e aparece no painel.
-- Essas regras são experimentais e exigem validação com vídeos reais antes de uso operacional. Nenhum caso confirma furto ou pagamento por si só.
+O QUE PERMANECE E LIMITES DO PILOTO
 
-CONEXÃO E RECUPERAÇÃO DE CÂMERAS
-
-- Câmeras IP, RTSP e NVR agora possuem limite de tempo para abrir o stream e receber quadros.
-- Quando uma fonte de rede cai, o VIGIL.AI tenta reconectar automaticamente em intervalos progressivos, sem sobrecarregar a câmera ou a rede.
-- Após uma conexão estável, o intervalo de reconexão volta ao tempo inicial.
-- O painel pode mostrar os estados **Conectando**, **Reconectando**, **Sem quadros**, **Ativa** e **Desativada**.
-- Se o Telegram estiver configurado, uma câmera que ficar sem imagem por pelo menos 30 segundos gera um aviso. Quando ela voltar a transmitir, o cliente recebe uma mensagem de recuperação. Quedas rápidas não geram esses avisos.
-- O leitor de câmera IP/RTSP agora funciona em processo separado. Se a leitura travar, o programa encerra esse leitor e tenta reconectar a câmera automaticamente. A análise daquela fonte fica indisponível durante a queda; a falta de imagem na saída não conta como saída de uma pessoa.
-
-CONFIABILIDADE DOS ALERTAS E EVIDÊNCIAS
-
-- Alertas e vídeos destinados ao Telegram agora entram em uma fila persistente antes do envio. Se a conexão cair, o programa tenta novamente em intervalos progressivos.
-- Ao reiniciar, o VIGIL.AI retoma envios pendentes e pode reconstruir um vídeo interrompido usando os trechos originais já preservados.
-- O iniciador tenta reiniciar o núcleo após uma falha inesperada, com limite para evitar reinícios contínuos.
-- Dados de acesso RTSP deixam de aparecer nas URLs de teste e prévia do navegador; os diagnósticos ocultam URLs e senhas.
-- O painel local continua sendo necessário para revisar casos e baixar vídeos que excedam o limite de envio do Telegram.
-
-ÁREAS E LINHA DO TEMPO
-
-- A passagem de uma pessoa ou objeto rastreado entre áreas nomeadas é registrada mesmo quando as áreas encostam.
-- Um percurso como `Varanda → Corredor → Saída` aparece na linha do tempo do mesmo incidente.
-- Cada transição mantém a gravação ativa pelos segundos posteriores configurados, respeitando o limite máximo do clipe.
-- A sequência registrada é uma evidência para análise humana; ela ainda não confirma automaticamente um furto.
-- O rastreamento de cada câmera agora mantém IDs próprios e é reiniciado quando a fonte reconecta, evitando que imagens de câmeras diferentes compartilhem o mesmo estado de rastreamento.
-
-ARQUIVOS DE EVIDÊNCIA
-
-- Cada incidente mantém um único vídeo original, um vídeo analisado e um arquivo JSON completo.
-- Cada área configurada recebe uma pasta própria dentro da câmera, usando o nome definido no painel, como `varanda`, `backyard` ou `corredor`.
-- As pastas de área contêm referências JSON para os incidentes relacionados àquela área, sem duplicar vídeos no disco.
-- Quando duas áreas têm o mesmo nome, o sistema acrescenta o ID somente para evitar conflito de pastas.
-
-LIMITAÇÕES CONHECIDAS DA VERSÃO ALPHA
-
-- O VIGIL.AI identifica objetos e registra eventos; ele não confirma automaticamente um furto.
-- Mercadorias específicas, marcas, latas e comportamentos como ocultar um item exigem modelos e regras adicionais.
-- A associação entre câmeras e a montagem do clipe da ocorrência são provisórias; podem errar ou ter lacunas se a pessoa não for reconhecida ou uma câmera perder conexão. O clipe não equivale à gravação integral da visita.
-- Não há processamento em nuvem, usuários no painel ou atualização automática. O Telegram depende de configuração técnica.
-- A análise funciona enquanto o programa principal está aberto.
+- O clipe padrão da ocorrência tem 30 segundos: 15 antes e 15 depois da saída observada. Uma retirada de produto ocorrida minutos antes pode não aparecer nesse clipe. A duração pode ser ajustada no configurador.
+- A reprodução ao vivo mostra as caixas e áreas; os MP4 salvos não contêm essas marcações. O ZIP completo inclui os trechos usados pelo sistema, sem prometer a gravação integral da visita.
+- O Telegram continua opcional: pode receber um pré-alerta e o clipe final quando ele couber no limite interno de 8 MB. Caso contrário, o responsável é orientado a consultar o painel.
+- A identificação de pessoas, objetos e possíveis ocorrências ainda exige revisão humana. O VIGIL.AI não confirma automaticamente um furto ou pagamento.
+- Desempenho, qualidade visual e espaço ocupado por várias câmeras simultâneas devem ser medidos no ambiente real do piloto.
 
 ANTES DE ATUALIZAR
 
-Faça uma cópia da pasta da instalação atual, incluindo `core\config` e os eventos que deseja guardar. Extraia a nova versão em outra pasta. Ao abrir, confira as câmeras cadastradas, suas fontes, classes monitoradas e áreas antes de iniciar o monitoramento.
+Faça uma cópia da pasta da instalação atual, incluindo core\config e os eventos que deseja guardar. Extraia a nova versão em outra pasta. Ao abrir, confira as câmeras, fontes, detecções e áreas salvas antes de iniciar o monitoramento.
 
 SUPORTE PARA TESTE
 
-Ao relatar um problema, informe a versão acima, o tipo e o modelo da câmera, a mensagem exibida e o horário aproximado. Se necessário, envie os arquivos recentes `core\logs\core-*.log`, `core\logs\configurator-*.log` e `core\logs\*-stdio-*.log` da pasta extraída, conferindo antes se não há dados de acesso.
+Ao relatar um problema, informe a versão, o tipo e o modelo da câmera, a mensagem exibida e o horário aproximado. Se necessário, envie os arquivos recentes core\logs\core-*.log, core\logs\configurator-*.log e core\logs\*-stdio-*.log da pasta extraída, conferindo antes se não há dados de acesso.

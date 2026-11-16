@@ -219,7 +219,7 @@ def main() -> None:
                              "--add-data", f"{ROOT / 'ui' / 'favicon.svg'};ui",
                              "--add-data", f"{ROOT / 'ui' / 'configurator_ui.css'};ui",
                              "--add-data", f"{ROOT / 'ui' / 'configurator_ui.js'};ui")
-        core = build("VigilAI-Core", "app.py", 55, 85, "--collect-all", "torchvision", "--collect-all", "openvino")
+        core = build("VigilAI-Core", "app.py", 55, 85, "--collect-all", "torchvision", "--collect-all", "openvino", "--collect-binaries", "imageio_ffmpeg")
 
         (package / "configurator").mkdir(parents=True)
         (package / "core" / "config").mkdir(parents=True)

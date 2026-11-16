@@ -1,10 +1,36 @@
 """Durable, deduplicated delivery queue for case notifications."""
 
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 from threading import RLock
 import time
+
+
+def case_has_pending_delivery(path, case_id):
+    path = Path(path)
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path, timeout=10)) as connection:
+        return connection.execute(
+            "SELECT 1 FROM deliveries WHERE case_id=? AND state IN ('pending', 'sending') LIMIT 1",
+            (case_id,),
+        ).fetchone() is not None
+
+
+def cancel_case_deliveries(path, case_id):
+    path = Path(path)
+    if not path.is_file():
+        return 0
+    with closing(sqlite3.connect(path, timeout=10)) as connection:
+        with connection:
+            cursor = connection.execute(
+                "UPDATE deliveries SET state='cancelled', updated_at=? "
+                "WHERE case_id=? AND state IN ('pending', 'sending')",
+                (time.time(), case_id),
+            )
+        return cursor.rowcount
 
 
 class NotificationOutbox:
@@ -83,7 +109,7 @@ class NotificationOutbox:
         with self.lock, self.connection:
             self.connection.execute(
                 """UPDATE deliveries SET state='sent', telegram_message_id=?,
-                   last_error=NULL, updated_at=? WHERE delivery_key=?""",
+                   last_error=NULL, updated_at=? WHERE delivery_key=? AND state='sending'""",
                 (message_id, time.time(), key),
             )
 
@@ -96,7 +122,7 @@ class NotificationOutbox:
             delay = min(300, 2 ** min(attempts, 8)) if retryable else 0
             self.connection.execute(
                 """UPDATE deliveries SET state=?, attempts=?, next_attempt_at=?,
-                   last_error=?, updated_at=? WHERE delivery_key=?""",
+                   last_error=?, updated_at=? WHERE delivery_key=? AND state='sending'""",
                 ("pending" if retryable else "failed", attempts, time.time() + delay,
                  str(error)[:500], time.time(), key),
             )
@@ -106,6 +132,11 @@ class NotificationOutbox:
             return dict(self.connection.execute(
                 "SELECT state, COUNT(*) FROM deliveries GROUP BY state"
             ).fetchall())
+
+    def is_cancelled(self, key):
+        with self.lock:
+            row = self.connection.execute("SELECT state FROM deliveries WHERE delivery_key=?", (key,)).fetchone()
+            return row is None or row[0] == "cancelled"
 
     def close(self):
         with self.lock:

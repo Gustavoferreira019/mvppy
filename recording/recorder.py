@@ -4,9 +4,14 @@ import json
 import logging
 from pathlib import Path
 import re
+import time
 import unicodedata
 
 import cv2
+import numpy as np
+
+from .timing import missing_intervals, observed_fps
+from .video_writer import H264Writer
 
 
 LOGGER = logging.getLogger("vigilai.events")
@@ -20,38 +25,60 @@ class EventRecorder:
         self.incidents_dir = self.output_dir / "incidents"
         self.incidents_dir.mkdir(parents=True, exist_ok=True)
         self.fps = max(float(fps), 1.0)
-        self.buffer = deque(maxlen=max(1, int(self.fps * before_seconds)))
-        self.annotated_buffer = deque(maxlen=self.buffer.maxlen)
+        self.before_seconds = max(float(before_seconds), 0.0)
+        self.buffer = deque(maxlen=max(1, int(max(self.fps, 20) * self.before_seconds * 2) + 1))
         self.after_seconds = max(float(after_seconds), 0.0)
         self.max_event_seconds = max(float(max_event_seconds), self.after_seconds)
         self.writer = None
-        self.annotated_writer = None
         self.active_event = None
         self.finish_at = None
         self.started_at = None
         self.incident_id = None
         self._area_directories = {}
 
-    def process(self, frame, events, annotated_frame=None):
-        self.buffer.append(frame.copy())
-        analyzed = annotated_frame if annotated_frame is not None else frame
-        self.annotated_buffer.append(analyzed.copy())
+    @staticmethod
+    def _encode(frame):
+        ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if not ok:
+            raise RuntimeError("Não foi possível guardar um quadro antes do evento")
+        return encoded.tobytes()
+
+    @staticmethod
+    def _decode(encoded):
+        frame = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise RuntimeError("Quadro anterior ao evento não pôde ser recuperado")
+        return frame
+
+    def _write_sample(self, timestamp, frame):
+        self.writer.write(frame)
+        self.active_event["source_timestamps"].append(timestamp)
+        self.active_event["video_ended_at"] = timestamp
+
+    def process(self, frame, events, annotated_frame=None, timestamp=None):
+        now = time.time() if timestamp is None else float(timestamp)
+        if self.buffer and now < self.buffer[-1][0]:
+            if self.active_event is not None:
+                self.active_event["interrupted_by_source_gap"] = True
+                self._finish()
+            self.reset_source()
+        encoded_raw = self._encode(frame)
+        self.buffer.append((now, encoded_raw))
+        while len(self.buffer) > 1 and now - self.buffer[0][0] > self.before_seconds:
+            self.buffer.popleft()
         if self.writer is None and events:
-            self._start(frame, events[0])
+            self._start(frame, events[0], now)
             self.active_event["timeline"].extend(events[1:])
             return
         if self.writer is not None:
             if events:
                 self.active_event["timeline"].extend(events)
-                now = datetime.now().timestamp()
                 self.finish_at = min(
                     self.started_at + self.max_event_seconds,
                     max(self.finish_at, now + self.after_seconds),
                 )
-            self.writer.write(frame)
-            if self.annotated_writer is not None:
-                self.annotated_writer.write(analyzed)
-            if datetime.now().timestamp() >= self.finish_at:
+            self._write_sample(now, frame)
+            if now >= self.finish_at:
                 self._finish()
 
     def close(self):
@@ -59,48 +86,41 @@ class EventRecorder:
             self._finish()
 
     def reset_source(self):
-        """Encerra um evento e descarta quadros anteriores a reconexao."""
-        self.close()
+        """Discard stale pre-event frames while preserving an active clip across a gap."""
+        if self.active_event is not None:
+            self.active_event["source_reconnected"] = True
         self.buffer.clear()
-        self.annotated_buffer.clear()
 
-    def _start(self, frame, event):
+    def _start(self, frame, event, now):
         height, width = frame.shape[:2]
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         self.incident_id = f"event_{stamp}"
         incident_dir = self.incidents_dir / self.incident_id
         incident_dir.mkdir(parents=True, exist_ok=False)
         video_path = incident_dir / "original.mp4"
-        annotated_video_path = incident_dir / "analise.mp4"
         metadata_path = incident_dir / "evento.json"
-        writer = cv2.VideoWriter(
-            str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (width, height)
-        )
+        source_fps = observed_fps([stamp for stamp, _ in self.buffer], self.fps)
+        writer = H264Writer(video_path, source_fps, (width, height))
         if not writer.isOpened():
             raise RuntimeError(f"Não foi possível criar o vídeo do evento: {video_path}")
-        annotated_writer = cv2.VideoWriter(
-            str(annotated_video_path), cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (width, height)
-        )
-        if not annotated_writer.isOpened():
-            writer.release()
-            raise RuntimeError(f"Não foi possível criar o vídeo analisado do evento: {annotated_video_path}")
-        for buffered_frame in self.buffer:
-            writer.write(buffered_frame)
-        for buffered_frame in self.annotated_buffer:
-            annotated_writer.write(buffered_frame)
         self.writer = writer
-        self.annotated_writer = annotated_writer
         self.active_event = {
             **event,
             "timeline": [event],
             "incident_id": self.incident_id,
             "incident_dir": str(incident_dir),
             "video": str(video_path),
-            "annotated_video": str(annotated_video_path),
+            "annotated_video": None,
             "metadata": str(metadata_path),
+            "video_fps": source_fps,
+            "video_started_at": self.buffer[0][0],
+            "video_ended_at": self.buffer[0][0],
+            "source_timestamps": [],
         }
+        for captured_at, raw in self.buffer:
+            self._write_sample(captured_at, self._decode(raw))
         self.metadata_path = metadata_path
-        self.started_at = datetime.now().timestamp()
+        self.started_at = now
         self.finish_at = self.started_at + self.after_seconds
         LOGGER.info("Evento %s iniciado: câmera=%s área=%s classe=%s",
                     self.incident_id, event.get("camera_id"), event.get("zone_id"), event.get("label"))
@@ -180,14 +200,15 @@ class EventRecorder:
         incident_id = self.incident_id
         event_count = len(self.active_event.get("timeline", []))
         self.writer.release()
-        if self.annotated_writer is not None:
-            self.annotated_writer.release()
+        times = self.active_event["source_timestamps"]
+        self.active_event["source_frames"] = len(times)
+        self.active_event["source_fps_observed"] = observed_fps(times, self.active_event["video_fps"])
+        self.active_event["missing_intervals"] = missing_intervals(times, self.active_event["video_fps"])
         self.metadata_path.write_text(
             json.dumps(self.active_event, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         self._write_area_indexes()
         self.writer = None
-        self.annotated_writer = None
         self.active_event = None
         self.finish_at = None
         self.started_at = None

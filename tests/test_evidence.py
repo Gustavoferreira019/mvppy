@@ -115,22 +115,20 @@ class EvidenceTests(unittest.TestCase):
         custom = select_evidence_windows(case, clip_seconds=60)
         self.assertEqual((1070.0, 1130.0), (custom[0]["start_at"], custom[0]["end_at"]))
 
-    def test_continuous_buffer_limits_frame_dimensions(self):
-        recorder = ContinuousRecorder(self.root, "Entrada", fps=5, max_size=(320, 180))
-        recorder.append(np.zeros((1200, 2000, 3), dtype=np.uint8), 100.0)
+    def test_continuous_buffer_preserves_source_dimensions(self):
+        recorder = ContinuousRecorder(self.root, "Entrada", fps=30)
+        recorder.append(np.zeros((1080, 1920, 3), dtype=np.uint8), 100.0)
         recorder.close()
         sidecar = next(recorder.directory.glob("*.json"))
         metadata = json.loads(sidecar.read_text(encoding="utf-8"))
-        self.assertLessEqual(metadata["width"], 320)
-        self.assertLessEqual(metadata["height"], 180)
+        self.assertEqual((1920, 1080), (metadata["width"], metadata["height"]))
 
-    def test_old_config_cannot_override_buffer_storage_ceiling(self):
-        recorder = ContinuousRecorder(self.root, "Entrada", fps=10, segment_seconds=30,
-                                      retention_seconds=3600, max_size=(1920, 1080))
-        self.assertEqual(5, recorder.fps)
+    def test_buffer_retention_limits_still_apply_without_resolution_cap(self):
+        recorder = ContinuousRecorder(self.root, "Entrada", fps=40, segment_seconds=30,
+                                      retention_seconds=3600)
+        self.assertEqual(30, recorder.fps)
         self.assertEqual(10, recorder.segment_seconds)
         self.assertEqual(900, recorder.retention_seconds)
-        self.assertEqual((960, 540), recorder.max_size)
         recorder.close()
 
     def test_case_video_omits_unrelated_middle_of_visit(self):

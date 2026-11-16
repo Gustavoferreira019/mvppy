@@ -7,7 +7,8 @@ from pathlib import Path
 from threading import Lock
 import time
 
-from .continuous import render_case_video, safe_name
+from .continuous import evidence_video_properties, render_case_video, safe_name
+from .timing import missing_intervals, observed_fps
 
 
 LOGGER = logging.getLogger("vigilai.cases")
@@ -51,7 +52,7 @@ def available_evidence_windows(requested, camera_segments):
 
 
 class CaseManager:
-    def __init__(self, output_dir, review_fps=5, notifier=None, clip_seconds=30):
+    def __init__(self, output_dir, review_fps=30, notifier=None, clip_seconds=30):
         self.directory = Path(output_dir) / "cases"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.pending_directory = Path(output_dir) / "pending_cases"
@@ -63,18 +64,23 @@ class CaseManager:
         self.lock = Lock()
         self._recover_existing()
 
+    def _deleted(self, case_id):
+        return (self.pending_directory / f"{safe_name(case_id)}.deleted").exists()
+
     @staticmethod
-    def _render_and_commit(destination, start_at, end_at, segments, fps, windows):
+    def _render_and_commit(destination, start_at, end_at, segments, fps, windows, tile_size):
         temporary = destination.with_name("evidencia.partial.mp4")
         temporary.unlink(missing_ok=True)
-        render_case_video(temporary, start_at, end_at, segments, fps, windows=windows)
+        render_case_video(temporary, start_at, end_at, segments, fps,
+                          tile_size=tile_size, windows=windows)
         temporary.replace(destination)
 
     def _submit_render(self, metadata_path, metadata, segments):
         future = self.executor.submit(
             self._render_and_commit, metadata_path.with_name("evidencia.mp4"),
             metadata["evidence_start_at"], metadata["evidence_end_at"],
-            segments, self.review_fps, metadata.get("evidence_windows"),
+            segments, metadata.get("evidence_fps", self.review_fps),
+            metadata.get("evidence_windows"), metadata.get("evidence_tile_size"),
         )
         future.add_done_callback(lambda completed: self._complete(metadata_path, completed))
 
@@ -84,6 +90,8 @@ class CaseManager:
             try:
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 case_id = metadata["case_id"]
+                if self._deleted(case_id):
+                    continue
                 if self.notifier is not None and metadata.get("notification_intent"):
                     self.notifier.alert(metadata)
                 status = metadata.get("video_status")
@@ -134,6 +142,8 @@ class CaseManager:
 
     def queue(self, case, clip_seconds=None):
         """Persist the event now; finish its post-event video later."""
+        if self._deleted(case["case_id"]):
+            return None
         duration = bounded_clip_seconds(self.clip_seconds if clip_seconds is None else clip_seconds)
         pending_path = self.pending_directory / f"{safe_name(case['case_id'])}.json"
         metadata_path = self.directory / safe_name(case["case_id"]) / "caso.json"
@@ -166,6 +176,9 @@ class CaseManager:
                 if now < float(pending["due_at"]):
                     continue
                 case = pending["case"]
+                if self._deleted(case["case_id"]):
+                    pending_path.unlink(missing_ok=True)
+                    continue
                 if self.notifier is not None:
                     self.notifier.alert(case)
                 self.save(case, visits, recorders, clip_seconds=pending["clip_seconds"])
@@ -176,6 +189,8 @@ class CaseManager:
         return completed
 
     def save(self, case, visits, recorders, clip_seconds=None):
+        if self._deleted(case["case_id"]):
+            return None
         case_dir = self.directory / safe_name(case["case_id"])
         case_dir.mkdir(parents=True, exist_ok=True)
         existing_path = case_dir / "caso.json"
@@ -211,8 +226,22 @@ class CaseManager:
                 ]
         requested_windows = windows
         windows, missing_events = available_evidence_windows(requested_windows, camera_segments)
+        coverage_gaps = []
+        for camera_id, segments in camera_segments.items():
+            for window in windows:
+                stamps = sorted(
+                    stamp for segment in segments for stamp in segment["timestamps"]
+                    if window["start_at"] <= stamp <= window["end_at"]
+                )
+                fps = observed_fps(stamps, self.review_fps)
+                coverage_gaps.extend({"camera_id": camera_id, **gap}
+                                     for gap in missing_intervals(stamps, fps))
         start_at = windows[0]["start_at"] if windows else requested_windows[0]["start_at"]
         end_at = windows[-1]["end_at"] if windows else requested_windows[-1]["end_at"]
+        evidence_fps, evidence_size = (
+            evidence_video_properties(camera_segments, self.review_fps, windows)
+            if camera_segments else (None, None)
+        )
         tracks = {}
         for actor in case["participants"]:
             visit = visits.get(actor)
@@ -228,10 +257,13 @@ class CaseManager:
             "evidence_windows": windows,
             "clip_seconds_requested": duration,
             "evidence_missing_events": missing_events,
+            "evidence_gaps": coverage_gaps,
+            "evidence_fps": evidence_fps,
+            "evidence_tile_size": evidence_size,
             "originals": originals,
             "tracks": tracks,
             "notification_intent": self.notifier is not None,
-            "coverage_note": "Clipe centrado na saída observada; partes sem imagem foram encurtadas e constam nos metadados. Não representa a visita completa.",
+            "coverage_note": "Clipe centrado na saída observada. Lacunas de uma câmera são cortadas; com várias câmeras, as demais continuam e a fonte indisponível é indicada. Os intervalos ausentes constam em evidence_gaps. Não representa a visita completa.",
         }
         metadata_path = case_dir / "caso.json"
         self._write_metadata(metadata_path, metadata)
@@ -261,7 +293,11 @@ class CaseManager:
             error = str(failure)
             metadata_path.with_name("evidencia.partial.mp4").unlink(missing_ok=True)
         with self.lock:
+            if not metadata_path.exists():
+                return
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if self._deleted(metadata["case_id"]):
+                return
             metadata["video_status"] = status
             if error:
                 metadata["video_error"] = error

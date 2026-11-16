@@ -1,7 +1,8 @@
-"""Isolated network-video reader. Stdout carries length-prefixed JPEG frames."""
+"""Isolated network-video reader. Frames carry capture time and JPEG data."""
 
 import json
 import logging
+import struct
 import sys
 import time
 
@@ -43,19 +44,22 @@ def main():
             network_open_timeout_seconds=float(request.get("open_timeout", 8)),
             network_read_timeout_seconds=float(request.get("read_timeout", 5)),
         )
+        captured_at = time.time()
         next_send = 0.0
         while True:
             now = time.monotonic()
             if now >= next_send:
-                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
                 if not ok:
                     raise RuntimeError("Não foi possível codificar um quadro da câmera")
                 data = encoded.tobytes()
                 sys.stdout.buffer.write(len(data).to_bytes(4, "big"))
+                sys.stdout.buffer.write(struct.pack("!d", captured_at))
                 sys.stdout.buffer.write(data)
                 sys.stdout.buffer.flush()
                 next_send = now + 1.0 / fps
             ok, frame = cap.read()
+            captured_at = time.time()
             if not ok or frame is None:
                 raise SourceFailure("SOURCE_READ_FAILED", "A fonte parou de entregar quadros.")
     except BrokenPipeError:

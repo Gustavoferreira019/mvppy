@@ -28,6 +28,7 @@ from integrations.telegram import TelegramNotifier
 from recording import EventRecorder
 from recording.cases import CaseManager
 from recording.continuous import ContinuousRecorder
+from recording.review import case_directory, cleanup_deleted_cases, prune_cases, prune_generic_incidents
 from tracking import PersonEmbedder, VisitRegistry
 from ui.renderer import Renderer
 from observability.logging_setup import configure_logging
@@ -64,7 +65,6 @@ RUNTIME_PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
 captures = {}
 engines = {}
 recorders = {}
-last_frame_ids = {}
 last_inference = {}
 last_people = {}
 latest = {}
@@ -82,6 +82,7 @@ case_manager = None
 pilot_signature = None
 last_heartbeat = 0.0
 last_case_flush = 0.0
+last_case_maintenance = float("-inf")
 last_preview_write = {}
 last_failed_config_mtime = -1
 camera_health = CameraHealthMonitor(
@@ -336,7 +337,6 @@ def reload_runtime(new_config):
             recorder = recorders.pop(name, None)
             if recorder is not None:
                 recorder.close()
-            last_frame_ids.pop(name, None)
             last_inference.pop(name, None)
             last_people.pop(name, None)
             latest.pop(name, None)
@@ -362,14 +362,11 @@ def reload_runtime(new_config):
         str(recording_root),
         product_classes,
         float(pilot_config.get("minimum_checkout_seconds", 15)),
-        float(pilot_config.get("continuous_fps", 5)),
         float(pilot_config.get("segment_seconds", 10)),
         float(pilot_config.get("retention_seconds", 900)),
-        float(pilot_config.get("review_fps", 5)),
         bool(telegram_config.get("enabled", False)),
         str(telegram_config.get("chat_id", "")),
         str(telegram_config.get("token_env", "VIGILAI_TELEGRAM_BOT_TOKEN")),
-        tuple(pilot_config.get("buffer_max_size", [960, 540])),
         int(pilot_config.get("evidence_clip_seconds", 30)),
     )
     if new_pilot_signature != pilot_signature:
@@ -383,10 +380,10 @@ def reload_runtime(new_config):
         exit_watcher = None
         case_manager = None
         notifier = None
-        if new_pilot_signature[8]:
+        if new_pilot_signature[6]:
             try:
                 notifier = TelegramNotifier(
-                    new_pilot_signature[9], new_pilot_signature[10],
+                    new_pilot_signature[7], new_pilot_signature[8],
                     outbox_path=BASE_DIR / "state" / "telegram-outbox.sqlite3",
                     config_path=CONFIG_FILE,
                 )
@@ -398,15 +395,14 @@ def reload_runtime(new_config):
             exit_watcher = ExitWatcher()
         if pilot_enabled or notifier is not None:
             case_manager = CaseManager(
-                recording_root, review_fps=new_pilot_signature[7], notifier=notifier,
-                clip_seconds=new_pilot_signature[12],
+                recording_root, review_fps=30.0, notifier=notifier,
+                clip_seconds=new_pilot_signature[9],
             )
         pilot_signature = new_pilot_signature
     for name, camera in desired.items():
         if name not in captures:
             captures[name] = Capture(camera["source"], connection=connection_config,
                                      camera_name=name)
-            last_frame_ids[name] = 0
             last_inference[name] = 0.0
             last_people[name] = []
             last_associations[name] = {}
@@ -423,10 +419,9 @@ def reload_runtime(new_config):
         if pilot_enabled and name not in continuous_recorders:
             continuous_recorders[name] = ContinuousRecorder(
                 recording_root, camera.get("id") or name,
-                fps=new_pilot_signature[4],
-                segment_seconds=new_pilot_signature[5],
-                retention_seconds=new_pilot_signature[6],
-                max_size=new_pilot_signature[11],
+                fps=30.0,
+                segment_seconds=new_pilot_signature[4],
+                retention_seconds=new_pilot_signature[5],
             )
         zone = camera.get("zone", events_config.get("restricted_zone", [0, 0, 1, 1]))
         zones = camera.get("zones") or [{
@@ -493,9 +488,8 @@ try:
         now = time.monotonic()
         panels = []
         for name, capture in list(captures.items()):
-            frame_id, frame = capture.read()
-            if frame is not None and frame_id != last_frame_ids[name]:
-                generation = capture.status()["connection_generation"]
+            packets = capture.drain_recording_frames()
+            for packet_index, (frame_id, frame, wall_now, generation) in enumerate(packets):
                 if generation != last_connection_generations[name]:
                     recorders[name].reset_source()
                     if name in continuous_recorders:
@@ -511,17 +505,17 @@ try:
                     last_people[name] = []
                     last_associations[name] = {}
                     last_connection_generations[name] = generation
-                last_frame_ids[name] = frame_id
-                last_seen[name] = now
-                wall_now = time.time()
+                packet_now = time.monotonic()
+                last_seen[name] = packet_now
                 if name in continuous_recorders:
                     try:
                         continuous_recorders[name].append(frame, wall_now)
                     except Exception:
                         LOGGER.exception("Falha na gravação contínua da câmera %s", name)
                 events = []
+                newest_packet = packet_index == len(packets) - 1
                 try:
-                    if now - last_inference[name] >= inference_interval:
+                    if newest_packet and packet_now - last_inference[name] >= inference_interval:
                         last_people[name] = detector.detect(frame, camera_id=name)
                         last_associations[name] = (
                             visit_registry.observe(name, last_people[name], frame, observed_at=wall_now)
@@ -545,7 +539,7 @@ try:
                                 if association is not None:
                                     event["visit_id"] = association.visit_id
                                     event["association_status"] = association.status
-                        last_inference[name] = now
+                        last_inference[name] = packet_now
                     annotated = renderer.draw(frame, last_people[name], last_associations[name])
                     draw_zones(annotated, engines[name].zones)
                     cv2.putText(annotated, name, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
@@ -555,16 +549,17 @@ try:
                 except Exception:
                     LOGGER.exception("Erro inesperado ao processar a câmera %s", name)
                     continue
-                latest[name] = annotated
-                if (not display_enabled or display_camera != name) and now - last_preview_write.get(name, 0.0) >= 0.2:
-                    cv2.imwrite(
-                        str(preview_path(name)),
-                        annotated,
-                        [cv2.IMWRITE_JPEG_QUALITY, 82],
-                    )
-                    last_preview_write[name] = now
+                if newest_packet:
+                    latest[name] = annotated
+                    if (not display_enabled or display_camera != name) and packet_now - last_preview_write.get(name, 0.0) >= 0.2:
+                        cv2.imwrite(
+                            str(preview_path(name)),
+                            annotated,
+                            [cv2.IMWRITE_JPEG_QUALITY, 82],
+                        )
+                        last_preview_write[name] = packet_now
                 try:
-                    recorders[name].process(frame, events, annotated)
+                    recorders[name].process(frame, events, annotated, timestamp=wall_now)
                 except Exception:
                     LOGGER.exception("Falha ao gravar evento da câmera %s", name)
             if display_camera and name != display_camera:
@@ -572,6 +567,7 @@ try:
             if name in latest and now - last_seen.get(name, 0) <= camera_timeout:
                 panels.append(cv2.resize(latest[name], display_size))
 
+        now = time.monotonic()
         if exit_watcher is not None and visit_registry is not None:
             connected_cameras = {
                 name for name, capture in captures.items()
@@ -594,6 +590,29 @@ try:
             case_manager.flush_due(visit_registry.visits if visit_registry is not None else {},
                                    continuous_recorders)
             last_case_flush = now
+
+        if now - last_case_maintenance >= 3600:
+            try:
+                output_dir = case_directory(config, BASE_DIR).parent
+                output_dir.mkdir(parents=True, exist_ok=True)
+                disk = shutil.disk_usage(output_dir)
+                if disk.total and disk.free / disk.total < 0.15:
+                    LOGGER.warning("Espaço livre para gravações baixo: %.1f%% (%d bytes)",
+                                   100 * disk.free / disk.total, disk.free)
+                if case_manager is not None:
+                    cleanup_deleted_cases(case_manager.directory)
+                    expired = prune_cases(case_manager.directory,
+                                          outbox_path=BASE_DIR / "state" / "telegram-outbox.sqlite3",
+                                          retention_days=(config.get("pilot") or {}).get("case_retention_days"))
+                    if expired:
+                        LOGGER.info("Retenção de ocorrências: %d caso(s) expirado(s)", len(expired))
+                generic_expired = prune_generic_incidents(
+                    output_dir, days=int((config.get("recording") or {}).get("incident_retention_days", 30)))
+                if generic_expired:
+                    LOGGER.info("Retenção de incidentes comuns: %d expirado(s)", generic_expired)
+            except Exception:
+                LOGGER.exception("Falha na manutenção das ocorrências")
+            last_case_maintenance = now
 
         if display_enabled and panels:
             try:

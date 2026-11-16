@@ -103,6 +103,8 @@ class TelegramNotifier:
         })
 
     def _deliver(self, job):
+        if job.get("key") and self.outbox.is_cancelled(job["key"]):
+            return None
         data = json.loads(job["payload"])
         if str(data.get("chat_id", "")) != self.chat_id:
             raise DeliveryError("Destino do Telegram alterado; envio antigo cancelado", retryable=False)

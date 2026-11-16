@@ -8,7 +8,6 @@ capture:
     reconnect_initial_seconds: 2
     reconnect_max_seconds: 30
     reconnect_stable_seconds: 60
-    network_worker_fps: 10
 detector:
   model_path: models/yolov8n.pt
   confidence: 0.5
@@ -24,12 +23,13 @@ pilot:
   camera_offline_alert_seconds: 30
   product_classes: [bottle, cup, laptop, cell phone]
   minimum_checkout_seconds: 15
-  continuous_fps: 5
   segment_seconds: 10
   retention_seconds: 900
-  buffer_max_size: [960, 540]
-  review_fps: 5
   evidence_clip_seconds: 30
+  case_retention_days:
+    default: 30
+    false_alarm: 7
+    confirmed_theft: 90
   telegram:
     enabled: false
     chat_id: ''
@@ -49,3 +49,4 @@ recording:
   before_seconds: 10
   after_seconds: 5
   max_event_seconds: 60
+  incident_retention_days: 30
