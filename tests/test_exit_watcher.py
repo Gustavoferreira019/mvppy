@@ -33,6 +33,48 @@ class ExitWatcherTests(unittest.TestCase):
         self.watcher.observe("door", [person((10, 10, 40, 90))], self.associations, self.zones, (100, 100, 3), 11)
         self.assertEqual([], self.watcher.poll(20, self.visits, {"door"}))
 
+    def test_one_shared_door_keeps_passages_separate_per_visit(self):
+        zones = [{"id": "main", "type": "door", "directions": {
+            "entrance": {"coordinates": [0, 0, 1, 1], "arrow": [.2, .5, .8, .5]},
+            "exit": {"coordinates": [0, 0, 1, 1], "arrow": [.8, .5, .2, .5]},
+        }}]
+        associations = {i: Association(f"P{i}", "uncertain" if i == 7 else "matched") for i in range(1, 8)}
+
+        def observe(x_positions, now):
+            people = [Detection(i, (x - 3, 10, x + 3, 50), .95, "person", 0)
+                      for i, x in enumerate(x_positions, 1)]
+            return self.watcher.observe("camera", people, associations, zones, (100, 100, 3), now)
+
+        self.assertEqual([], observe([25] * 5 + [75] * 2, 1))
+        crossings = observe([75] * 5 + [25] * 2, 1.2)
+        self.assertEqual([("entrance", f"P{i}") for i in range(1, 6)] +
+                         [("exit", "P6"), ("exit", "P7")],
+                         [(fact["type"], fact["visit_id"]) for fact in crossings])
+        self.assertEqual([], observe([75] * 5 + [25] * 2, 1.4))
+        exits = self.watcher.poll(1.4, {}, {"camera"})
+        self.assertEqual(["P6", "P7"], [fact["visit_id"] for fact in exits])
+        self.assertEqual("uncertain", exits[-1]["association_status"])
+
+    def test_exit_only_ignores_approach_reverse_disappearance_and_reconnect(self):
+        zones = [{"id": "main", "type": "door", "directions": {
+            "exit": {"coordinates": [.2, 0, .8, 1], "arrow": [.7, .5, .3, .5]},
+        }}]
+
+        def observe(x, now):
+            return self.watcher.observe("camera", [person((x - 3, 10, x + 3, 50))], self.associations,
+                                        zones, (100, 100, 3), now)
+
+        self.assertEqual([], observe(30, 1))
+        self.assertEqual([], observe(70, 1.2))
+        self.assertEqual([], observe(50, 1.4))
+        self.assertEqual([], observe(70, 1.6))
+        self.assertEqual([], self.watcher.poll(4, self.visits, {"camera"}))
+        self.assertEqual([], observe(30, 4))
+        self.assertEqual([], observe(70, 4.2))
+        self.watcher.reset_camera("camera")
+        self.assertEqual([], observe(30, 4.4))
+        self.assertEqual([], self.watcher.poll(5, self.visits, {"camera"}))
+
 
 if __name__ == "__main__":
     unittest.main()

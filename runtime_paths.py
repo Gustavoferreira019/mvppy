@@ -9,6 +9,7 @@ diagnostics.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -18,6 +19,12 @@ DATA_DIR_ENV = "VIGILAI_DATA_DIR"
 DATA_DIR_FILE = "data-dir.txt"
 ENVIRONMENT_FILE = Path("config") / "vigilai.env"
 _KEY = re.compile(r"VIGILAI_[A-Z0-9_]+")
+
+
+def live_frame_path(directory, camera_name, *, markings=True):
+    key = hashlib.sha1(str(camera_name).encode("utf-8")).hexdigest()
+    suffix = ".jpg" if markings else ".clean.jpg"
+    return Path(directory) / (key + suffix)
 
 
 def installed_data_dir(install_root):

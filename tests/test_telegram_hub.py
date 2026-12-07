@@ -32,7 +32,7 @@ class TelegramHubTests(unittest.TestCase):
             self.next_message += 1
             return {"message_id": self.next_message}
         self.telegram = patch.object(self.hub, "bot_request", side_effect=telegram)
-        self.telegram.start()
+        self.bot = self.telegram.start()
 
     def tearDown(self):
         self.telegram.stop()
@@ -94,6 +94,34 @@ class TelegramHubTests(unittest.TestCase):
         self.assertEqual([], self.hub.clip_requests("store_001"))
         with self.assertRaises(HubError):
             self.hub.send("store_001", payload)
+
+    def test_activation_clip_confirmation_is_bound_to_current_group_and_reviewer(self):
+        self.link("store_001", -1001)
+        self.link("store_002", -1002)
+        def reviewer(chat, user):
+            self.assertTrue(self.hub.handle_message({"chat": {"id": chat}, "from": {"id": 10},
+                "text": "/revisor", "reply_to_message": {"from": {"id": user}}}))
+
+        reviewer(-1001, 42)
+        reviewer(-1002, 42)
+        with patch("integrations.telegram_hub.test_document", return_value=b"synthetic clip"):
+            self.assertEqual("pending", self.hub.activation_test("store_001")["activation_test"])
+        method, payload, files = self.bot.call_args.args
+        self.assertEqual("sendDocument", method)
+        self.assertEqual("-1001", payload["chat_id"])
+        self.assertEqual(b"synthetic clip", files["document"][1])
+        nonce = json.loads(payload["reply_markup"])["inline_keyboard"][0][0]["callback_data"]
+        callback = {"id": "callback", "data": nonce, "from": {"id": 42},
+                    "message": {"message_id": self.next_message, "chat": {"id": -1002}}}
+        self.hub.handle_callback(callback)
+        self.assertEqual("untested", self.hub.status("store_002")["activation_test"])
+        self.assertEqual("pending", self.hub.status("store_001")["activation_test"])
+        callback["message"]["chat"]["id"] = -1001
+        self.hub.handle_callback(callback)
+        self.assertEqual("confirmed", self.hub.status("store_001")["activation_test"])
+        self.assertEqual([], self.hub.reviews("store_001", 0))
+        reviewer(-1001, 43)
+        self.assertEqual("untested", self.hub.status("store_001")["activation_test"])
 
     def test_overflow_counted_per_case_and_deleted_evidence_cannot_be_released(self):
         path = self.root / "overflow.sqlite3"

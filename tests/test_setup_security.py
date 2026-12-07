@@ -1,17 +1,103 @@
 import unittest
 from http.server import ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
 import threading
+import time
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from capture.redaction import redact_text
 from capture.source import SourceFailure
+from runtime_paths import live_frame_path
 from setup_server import SetupHandler, valid_rtmp_url
 
 
 class SetupSecurityTests(unittest.TestCase):
+    def test_door_directions_can_be_saved_and_edited_but_cannot_both_be_skipped(self):
+        camera = {"id": "cam1", "name": "Entrada", "source": "rtsp://camera.local/stream"}
+        config = {"capture": {"cameras": [camera]}}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SetupHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        entrance = {"coordinates": [.1, .1, .9, .9], "arrow": [.2, .5, .8, .5]}
+        exit = {"coordinates": [.1, .1, .9, .9], "arrow": [.8, .5, .2, .5]}
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        def save_door(directions):
+            fields = {
+                "action": "save", "camera_id": "cam1", "camera_name": "Entrada",
+                "source": camera["source"], "source_type": "ip",
+                "detection_classes": '["person"]',
+                "zones_json": json.dumps([{"id": "door1", "type": "door", "name": "Principal",
+                                           "directions": directions}]),
+            }
+            with urlopen(Request(base + "/", data=urlencode(fields).encode()), timeout=5) as response:
+                self.assertEqual(200, response.status)
+
+        try:
+            with patch("setup_server.load_config", return_value=config), \
+                    patch("setup_server.save_config") as save, patch("setup_server.RTMP_MANAGER"):
+                save_door({"entrance": entrance, "exit": exit})
+                self.assertEqual({"entrance": entrance, "exit": exit},
+                                 config["capture"]["cameras"][0]["zones"][0]["directions"])
+                save_door({"exit": exit})
+                self.assertEqual({"exit": exit}, config["capture"]["cameras"][0]["zones"][0]["directions"])
+                for invalid in ({}, {"entrance": entrance, "exit": entrance}):
+                    with self.assertRaises(HTTPError) as failure:
+                        save_door(invalid)
+                    self.assertEqual(400, failure.exception.code)
+                self.assertEqual(2, save.call_count)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_monitor_switches_between_live_frames_and_rejects_stale_images(self):
+        directory = Path(__file__).parent / f"_live_{uuid4().hex[:8]}"
+        directory.mkdir()
+        marked = live_frame_path(directory, "Entrada")
+        clean = live_frame_path(directory, "Entrada", markings=False)
+        marked.write_bytes(b"marked")
+        clean.write_bytes(b"clean")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SetupHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        camera = {"id": "cam1", "name": "Entrada", "source": "rtsp://user:secret@camera/stream"}
+        state = {"cameras": ["Entrada"], "capture_states": {"Entrada": {"state": "connected"}}}
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            with patch("setup_server.load_config", return_value={"capture": {"cameras": [camera]}}), \
+                    patch("setup_server.runtime_status", return_value=state), \
+                    patch("setup_server.RUNTIME_PREVIEW_DIR", directory):
+                with urlopen(base + "/monitor?camera_id=cam1", timeout=5) as response:
+                    page = response.read().decode("utf-8")
+                self.assertIn("Mostrar marcações", page)
+                self.assertNotIn(camera["source"], page)
+                for toggle, expected in (("1", b"marked"), ("0", b"clean"), ("1", b"marked")):
+                    with urlopen(base + f"/monitor/frame?camera_id=cam1&markings={toggle}", timeout=5) as response:
+                        self.assertEqual(expected, response.read())
+                        self.assertEqual("no-store", response.headers["Cache-Control"])
+                expired = time.time() - 10
+                os.utime(clean, (expired, expired))
+                with self.assertRaises(HTTPError) as unavailable:
+                    urlopen(base + "/monitor/frame?camera_id=cam1&markings=0", timeout=5)
+                self.assertEqual(503, unavailable.exception.code)
+                with self.assertRaises(HTTPError) as unknown:
+                    urlopen(base + "/monitor/frame?camera_id=unknown", timeout=5)
+                self.assertEqual(404, unknown.exception.code)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            marked.unlink()
+            clean.unlink()
+            directory.rmdir()
+
     def test_rtmp_url_requires_server_and_stream_path(self):
         self.assertTrue(valid_rtmp_url("rtmp://video.local/live/cam"))
         self.assertTrue(valid_rtmp_url("rtmps://video.local/live/cam"))

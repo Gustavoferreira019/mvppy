@@ -29,14 +29,15 @@ class TelegramPairing:
     def token():
         return os.environ.get(TOKEN_ENV, "").strip()
 
-    def request(self, method, data=None):
-        token = self.token()
+    def request(self, method, data=None, files=None, *, token_env=TOKEN_ENV):
+        token = self.token() if token_env == TOKEN_ENV else os.environ.get(token_env, "").strip()
         if not token:
-            raise TelegramPairingError(f"Defina {TOKEN_ENV} antes de iniciar o VIGIL.AI.")
+            raise TelegramPairingError(f"Defina {token_env} antes de iniciar o VIGIL.AI.")
         try:
+            options = {"files": files} if files is not None else {}
             response = requests.post(
                 f"https://api.telegram.org/bot{token}/{method}",
-                data=data or {}, timeout=12,
+                data=data or {}, timeout=12, **options,
             )
             payload = response.json()
         except (requests.RequestException, ValueError):

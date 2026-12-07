@@ -2,6 +2,8 @@
 
 O `integrations/telegram_hub.py` é um serviço central separado do núcleo e do configurador de cada instalação. Ele é o único processo com o token do bot VIGIL.AI e o único que consulta `getUpdates`. Cada loja mantém seu próprio grupo privado. O hub associa **ID da instalação → grupo** e só envia alertas para o grupo vinculado. As instalações enviam mensagens e consultam revisões autenticadas por uma chave própria.
 
+Atualize o hub antes de colocar em produção um painel com **Ativação da loja**. A rota autenticada `POST /v1/activation-test` envia um clipe sintético ao grupo atual. O hub só confirma o teste quando o responsável registrado toca no botão da mensagem, no grupo vinculado. O painel e o núcleo consultam esse resultado em `GET /v1/status`.
+
 ## Fluxo do instalador
 
 O operador do VIGIL.AI provisiona as credenciais da instalação antes da visita. Na aba Telegram, o instalador salva o nome da loja. O painel exibe o link exclusivo **Adicionar bot ao grupo desta loja**. No Telegram, ele cria o grupo privado, abre esse link para adicionar o bot e inclui as pessoas do cliente. O bot recebe o código de uso único, vincula o grupo e envia a confirmação. O painel atualiza o estado automaticamente. O link vence em uma hora; recarregar a página gera outro. O instalador não precisa criar um bot nem copiar um token por cliente.

@@ -7,7 +7,6 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--capture-worker"]:
 
 import time
 import json
-import hashlib
 import logging
 import os
 import shutil
@@ -28,6 +27,8 @@ from events.visit_rules import VisitCaseEngine
 from integrations.telegram import TelegramNotifier
 from integrations.outbox import prune_cancelled_deliveries
 from integrations.telegram_hub_client import HubTelegramNotifier
+from integrations.activation_probe import local_database, proof
+from monitoring_activation import StoreActivation, direct_destination, hub_destination
 from recording import EventRecorder
 from recording.cases import CaseManager, parse_quiet_hours
 from recording.continuous import ContinuousRecorder
@@ -36,7 +37,7 @@ from tracking import PersonEmbedder, VisitRegistry
 from ui.renderer import Renderer
 from observability.logging_setup import configure_logging
 from observability.metrics import MetricsLog, PerformanceTracker, ResourceMonitor
-from runtime_paths import load_environment_file, resolve_data_dir
+from runtime_paths import live_frame_path, load_environment_file, resolve_data_dir
 
 
 LOGGER = logging.getLogger("vigilai.core")
@@ -96,6 +97,8 @@ exit_watcher = None
 continuous_recorders = {}
 case_manager = None
 pilot_signature = None
+store_activation = StoreActivation(DATA_DIR)
+production_active = False
 last_heartbeat = 0.0
 last_case_flush = 0.0
 last_case_maintenance = float("-inf")
@@ -109,7 +112,10 @@ last_performance_summary = time.monotonic()
 
 def record_camera_outage(camera_id, since, until):
     """Availability history: every outage, alerted or not, with its duration."""
-    METRICS.record("camera_outage", camera_id=str(camera_id), since=round(since, 1),
+    # The name matches the camera list of core_started, so reports need no config.
+    name = next((camera["name"] for camera in camera_configs_from(config)
+                 if str(camera.get("id") or camera["name"]) == str(camera_id)), str(camera_id))
+    METRICS.record("camera_outage", camera_id=str(camera_id), camera=name, since=round(since, 1),
                    until=round(until, 1), seconds=round(max(0.0, until - since), 1))
 
 
@@ -124,9 +130,15 @@ display_enabled = False
 display_camera = None
 
 
-def preview_path(camera_name):
-    key = hashlib.sha1(str(camera_name).encode("utf-8")).hexdigest()
-    return RUNTIME_PREVIEW_DIR / f"{key}.jpg"
+def publish_live_frames(camera_name, frame, annotated):
+    for markings, image in ((False, frame), (True, annotated)):
+        path = live_frame_path(RUNTIME_PREVIEW_DIR, camera_name, markings=markings)
+        temporary = path.with_suffix(".tmp.jpg")
+        try:
+            if cv2.imwrite(str(temporary), image, [cv2.IMWRITE_JPEG_QUALITY, 82]):
+                temporary.replace(path)
+        except (OSError, cv2.error) as error:
+            LOGGER.debug("Não foi possível publicar o quadro ao vivo de %s: %s", camera_name, error)
 
 
 def draw_zone(image, zone):
@@ -148,6 +160,23 @@ def draw_zones(image, zones):
     }
     height, width = image.shape[:2]
     for configured_zone in zones or []:
+        if configured_zone.get("type") == "door":
+            for direction, gate in (configured_zone.get("directions") or {}).items():
+                if direction not in ("entrance", "exit"):
+                    continue
+                color = colors[direction]
+                draw_zone(image, gate["coordinates"])
+                ax, ay, bx, by = gate["arrow"]
+                shift = 7
+                dx, dy = (bx - ax) * width, (by - ay) * height
+                length = max(1.0, (dx * dx + dy * dy) ** .5)
+                offset_x, offset_y = -dy * shift / length, dx * shift / length
+                start = (int(ax * width + offset_x), int(ay * height + offset_y))
+                end = (int(bx * width + offset_x), int(by * height + offset_y))
+                cv2.arrowedLine(image, start, end, color, 2, tipLength=.22)
+                label = "Entrada" if direction == "entrance" else "Saida"
+                cv2.putText(image, label, (end[0], max(17, end[1] - 8)), cv2.FONT_HERSHEY_SIMPLEX, .55, color, 2)
+            continue
         coordinates = configured_zone.get("coordinates", [0, 0, 1, 1])
         x1, y1, x2, y2 = [float(value) for value in coordinates]
         left, right = sorted((int(x1 * width), int(x2 * width)))
@@ -188,6 +217,7 @@ def write_runtime_status(running):
         },
         "pilot_cases": {
             "available": visit_case_engine is not None,
+            "store_active": running and production_active,
             "continuous_cameras": list(continuous_recorders),
             "telegram_deliveries": telegram_delivery_status(),
             "disk_free_bytes": recording_disk_free(),
@@ -237,11 +267,11 @@ def poll_camera_health():
         kind, outage_id, elapsed = transition
         try:
             if kind == "offline":
-                if notifier is not None:
+                if notifier is not None and production_active:
                     notifier.camera_offline(outage_id, name, elapsed)
                 LOGGER.warning("Câmera %s sem imagem há %.0f segundos", name, elapsed)
             else:
-                if notifier is not None:
+                if notifier is not None and production_active:
                     notifier.camera_recovered(outage_id, name, elapsed)
                 LOGGER.info("Câmera %s recuperada após %.0f segundos", name, elapsed)
             camera_health.acknowledge(camera_id, kind, outage_id)
@@ -495,6 +525,7 @@ def reload_runtime(new_config):
                         config_path=CONFIG_FILE,
                         store_name=str((new_config.get("store") or {}).get("name", "")).strip(),
                         review_directory=recording_root / "cases",
+                        delivery_allowed=lambda: production_active,
                     )
                 else:
                     notifier = TelegramNotifier(
@@ -504,6 +535,7 @@ def reload_runtime(new_config):
                         store_name=str((new_config.get("store") or {}).get("name", "")).strip(),
                         reviewer_id=new_pilot_signature[10],
                         review_directory=recording_root / "cases",
+                        delivery_allowed=lambda: production_active,
                     )
             except ValueError as error:
                 LOGGER.error("Notificações Telegram desativadas: %s", error)
@@ -552,6 +584,8 @@ def reload_runtime(new_config):
             "type": camera.get("zone_type", "interest"),
             "coordinates": zone,
         }]
+        if exit_watcher is not None and name in engines and engines[name].zones != zones:
+            exit_watcher.reset_camera(name)
         recorders[name].register_areas(zones)
         engines[name] = EventEngine(
             zone,
@@ -567,6 +601,7 @@ def reload_runtime(new_config):
     display_size = tuple(performance.get("display_size", [640, 360]))
     camera_timeout = float(performance.get("camera_timeout_seconds", 5))
     config = new_config
+    refresh_store_activation()
     for name in sorted(set(desired) - set(previous_sources)):
         LOGGER.info("Câmera ativada no núcleo: %s", name)
     for name in sorted(set(previous_sources) - set(desired)):
@@ -575,9 +610,40 @@ def reload_runtime(new_config):
         if str(previous_sources[name]) != str(desired[name]["source"]):
             LOGGER.info("Fonte da câmera atualizada no núcleo: %s", name)
     LOGGER.info("Configuração aplicada: %d câmera(s) ativa(s)", len(desired))
+    if set(desired) != set(previous_sources):
+        # Availability counts each camera only while it is configured.
+        METRICS.record("cameras", cameras=sorted(desired))
     if case_manager is not None and continuous_recorders:
         case_manager.flush_due(visit_registry.visits if visit_registry is not None else {},
                                continuous_recorders)
+
+
+def refresh_store_activation():
+    global production_active, interaction_extractor, visit_case_engine, exit_watcher
+
+    notifier = case_manager.notifier if case_manager is not None else None
+    destination, test = "", "unlinked"
+    try:
+        if isinstance(notifier, HubTelegramNotifier):
+            status = notifier.activation_status
+            destination = hub_destination(notifier.client, status)
+            test = status.get("activation_test")
+        elif notifier is not None:
+            destination, _, _, _ = direct_destination(config)
+            if destination:
+                with local_database(DATA_DIR) as db:
+                    test = proof(db, "local", destination)
+        active = interaction_extractor is not None and store_activation.status(config, destination, test)["active"]
+    except Exception:
+        LOGGER.exception("Falha ao verificar a ativação da loja")
+        active = False
+    if active != production_active:
+        if interaction_extractor is not None:
+            interaction_extractor = InteractionExtractor(product_classes=pilot_signature[2])
+            visit_case_engine = VisitCaseEngine(minimum_checkout_seconds=pilot_signature[3])
+            exit_watcher = ExitWatcher(absence_seconds=pilot_signature[16])
+        production_active = active
+        LOGGER.info("Loja %s", "ativa para ocorrências e alertas" if active else "em configuração")
 
 
 reload_runtime(config)
@@ -590,11 +656,6 @@ try:
     while True:
         loop_started = time.monotonic()
         poll_display_control()
-        if time.monotonic() - last_heartbeat >= 1.0:
-            poll_camera_health()
-            update_performance()
-            write_runtime_status(True)
-            last_heartbeat = time.monotonic()
         current_mtime = None
         try:
             current_mtime = CONFIG_FILE.stat().st_mtime
@@ -608,6 +669,12 @@ try:
             if current_mtime != last_failed_config_mtime:
                 LOGGER.exception("Configuração alterada não pôde ser aplicada")
                 last_failed_config_mtime = current_mtime
+        if time.monotonic() - last_heartbeat >= 1.0:
+            refresh_store_activation()
+            poll_camera_health()
+            update_performance()
+            write_runtime_status(True)
+            last_heartbeat = time.monotonic()
 
         now = time.monotonic()
         panels = []
@@ -649,16 +716,22 @@ try:
                         )
                         events = engines[name].process(last_people[name], frame.shape)
                         if interaction_extractor is not None:
-                            facts = interaction_extractor.process(
+                            if production_active:
+                                for fact in interaction_extractor.process(
+                                    name, last_people[name], last_associations[name],
+                                    engines[name].zones, frame.shape, wall_now,
+                                ):
+                                    visit_case_engine.observe(fact)
+                            crossings = exit_watcher.observe(
                                 name, last_people[name], last_associations[name],
                                 engines[name].zones, frame.shape, wall_now,
                             )
-                            for fact in facts:
-                                visit_case_engine.observe(fact)
-                            exit_watcher.observe(
-                                name, last_people[name], last_associations[name],
-                                engines[name].zones, frame.shape, wall_now,
-                            )
+                            events.extend({
+                                **fact,
+                                "type": "person_entered_door" if fact["type"] == "entrance" else "person_exited_door",
+                                "zone_type": "door",
+                                "label": "person",
+                            } for fact in crossings)
                         for event in events:
                             if event["label"].casefold() == "person":
                                 association = last_associations[name].get(event["track_id"])
@@ -678,12 +751,8 @@ try:
                     continue
                 if newest_packet:
                     latest[name] = annotated
-                    if (not display_enabled or display_camera != name) and packet_now - last_preview_write.get(name, 0.0) >= 0.2:
-                        cv2.imwrite(
-                            str(preview_path(name)),
-                            annotated,
-                            [cv2.IMWRITE_JPEG_QUALITY, 82],
-                        )
+                    if packet_now - last_preview_write.get(name, 0.0) >= 0.2:
+                        publish_live_frames(name, frame, annotated)
                         last_preview_write[name] = packet_now
                 try:
                     recorders[name].process(frame, events, annotated, timestamp=wall_now)
@@ -701,6 +770,8 @@ try:
                 if capture.status()["state"] == "connected" and now - last_seen.get(name, 0) <= camera_timeout
             }
             for exit_fact in exit_watcher.poll(time.time(), visit_registry.visits, connected_cameras):
+                if not production_active:
+                    continue
                 case = visit_case_engine.observe(exit_fact)
                 if case is not None:
                     try:

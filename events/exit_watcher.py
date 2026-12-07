@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from .door_crossing import DoorCrossing
+
 
 @dataclass
 class PendingExit:
@@ -15,8 +17,14 @@ class ExitWatcher:
     def __init__(self, absence_seconds=3.0):
         self.absence_seconds = float(absence_seconds)
         self.pending: dict[str, PendingExit] = {}
+        self.directional = DoorCrossing()
+        self.confirmed_exits = []
 
     def reset_camera(self, camera_id):
+        self.directional.reset_camera(camera_id)
+        self.confirmed_exits = [
+            fact for fact in self.confirmed_exits if fact["camera_id"] != str(camera_id)
+        ]
         for visit_id, pending in list(self.pending.items()):
             if pending.camera_id == str(camera_id):
                 self.pending.pop(visit_id, None)
@@ -30,6 +38,13 @@ class ExitWatcher:
         return x1 * width <= center[0] <= x2 * width and y1 * height <= center[1] <= y2 * height
 
     def observe(self, camera_id, detections, associations, zones, frame_shape, observed_at):
+        crossings, door_visits = self.directional.observe(
+            camera_id, detections, associations, zones, frame_shape, observed_at,
+        )
+        for fact in crossings:
+            self.pending.pop(fact["visit_id"], None)
+            if fact["type"] == "exit":
+                self.confirmed_exits.append(fact)
         exits = [zone for zone in zones if zone.get("type") == "exit"]
         inside_store = [zone for zone in zones if zone.get("type") in {"products", "checkout", "entrance"}]
         for person in detections:
@@ -37,6 +52,9 @@ class ExitWatcher:
                 continue
             association = associations[person.track_id]
             visit_id = association.visit_id
+            if visit_id in door_visits:
+                self.pending.pop(visit_id, None)
+                continue
             on_exit = any(self._inside(person, zone, frame_shape) for zone in exits)
             if on_exit:
                 self.pending[visit_id] = PendingExit(visit_id, str(camera_id), float(observed_at), association.status)
@@ -46,9 +64,10 @@ class ExitWatcher:
                     self._inside(person, zone, frame_shape) for zone in inside_store
                 ):
                     self.pending.pop(visit_id, None)
+        return crossings
 
     def poll(self, now, visits, connected_cameras):
-        facts = []
+        facts, self.confirmed_exits = self.confirmed_exits, []
         for visit_id, pending in list(self.pending.items()):
             visit = visits.get(visit_id)
             if visit is None:

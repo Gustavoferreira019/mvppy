@@ -25,11 +25,122 @@
     <button type="button" data-section="registered">Câmeras cadastradas</button>
     <button type="button" data-section="register">Adicionar câmera</button>
     <a href="/cases">Ocorrências</a>
-    <button type="button" data-section="telegram">Telegram</button>`;
+    <button type="button" data-section="telegram">Telegram</button>
+    <button type="button" data-section="activation">Ativação da loja</button>`;
   sectionSelect.previousElementSibling.style.display = 'none';
   sectionSelect.style.display = 'none';
   main.querySelector("a[href='/cases']")?.remove();
   main.insertBefore(navigation, sectionSelect);
+
+  const activation = document.createElement('section');
+  activation.id = 'activationSection';
+  activation.className = 'wizard-panel';
+  activation.hidden = true;
+  activation.innerHTML = `
+    <div><h2>Ativação da loja</h2><p id="activationState" role="status">Carregando checklist…</p></div>
+    <div><h3>Cobertura das câmeras</h3><ul id="activationRoles"></ul></div>
+    <fieldset id="activationChecks">
+      <legend>Teste presencial do instalador</legend>
+      <label><input type="checkbox" id="activationTrajectory"> Validei o percurso da entrada até a saída, passando pelos produtos e pelo totem.</label>
+      <label><input type="checkbox" id="activationDirection"> Testei os cruzamentos nas portas e confirmei que o sistema distinguiu entrada de saída.</label>
+      <button type="button" class="secondary" data-activation="checks">Salvar checklist</button>
+    </fieldset>
+    <div class="activation-telegram"><h3>Entrega pelo Telegram</h3>
+      <p id="activationTelegram"></p>
+      <div class="actions">
+        <button type="button" class="secondary" data-activation="test">Enviar clipe de teste</button>
+        <button type="button" class="secondary" data-activation="status">Atualizar checklist</button>
+      </div>
+    </div>
+    <div class="actions"><button type="button" class="primary" data-activation="enable">Ativar loja</button></div>
+    <p id="activationMessage" role="status"></p>`;
+  main.appendChild(activation);
+  const activationChecks = activation.querySelector('#activationChecks');
+  const trajectory = activation.querySelector('#activationTrajectory');
+  const direction = activation.querySelector('#activationDirection');
+  let activationData;
+  let activationBusy = false;
+
+  function updateActivationControls() {
+    const valid = trajectory.checked && direction.checked;
+    const approved = activationData?.trajectory_approved;
+    activationChecks.disabled = activationBusy || !activationData?.coverage_complete;
+    activation.querySelector('[data-activation="checks"]').disabled = !valid || approved;
+    activation.querySelector('[data-activation="test"]').disabled = activationBusy ||
+      !activationData?.telegram_linked || activationData.telegram_test === 'confirmed';
+    activation.querySelector('[data-activation="status"]').disabled = activationBusy;
+    activation.querySelector('[data-activation="enable"]').disabled = activationBusy ||
+      !activationData?.coverage_complete || activationData.active ||
+      (!valid && !approved) || activationData.telegram_test !== 'confirmed';
+  }
+
+  function paintActivation(data) {
+    if (data.coverage_revision !== activationData?.coverage_revision || data.trajectory_approved) {
+      trajectory.checked = direction.checked = data.trajectory_approved;
+    }
+    activationData = data;
+    activation.querySelector('#activationState').textContent = data.active ? 'Ativa' :
+      data.telegram_test === 'unavailable' ? 'Validação do Telegram temporariamente indisponível' :
+      data.coverage_complete ? 'Aguardando conclusão do checklist' : 'Em configuração';
+    const labels = {entrance: 'Entrada', products: 'Produtos', checkout: 'Totem', exit: 'Saída'};
+    const roles = activation.querySelector('#activationRoles');
+    roles.replaceChildren();
+    for (const [key, label] of Object.entries(labels)) {
+      const row = document.createElement('li');
+      const heading = document.createElement('strong');
+      const detail = document.createElement('span');
+      heading.textContent = label;
+      const sources = data.roles[key];
+      row.dataset.covered = Boolean(sources.length);
+      detail.textContent = sources.length ? sources.map(item => item.camera + ' · ' + item.area).join(', ') :
+        (key === 'entrance' || key === 'exit' ? 'Configure a área e a seta de uma porta.' : 'Configure uma área em uma câmera habilitada.');
+      row.append(heading, detail);
+      roles.append(row);
+    }
+    if (!data.analysis_enabled) {
+      activation.querySelector('#activationState').textContent = 'Habilite a análise e o rastreamento para ativar.';
+    }
+    const descriptions = {
+      unlinked: 'Vincule o grupo na aba Telegram e indique a conta responsável pela revisão.',
+      untested: 'Envie o clipe de teste ao grupo vinculado.',
+      pending: 'O responsável deve abrir o clipe e tocar em “Confirmar revisão do teste”. Depois, atualize o checklist aqui.',
+      confirmed: 'O responsável confirmou a revisão do clipe no grupo vinculado.',
+      unavailable: 'O serviço Telegram está indisponível. Atualize o checklist quando a conexão voltar.'
+    };
+    activation.querySelector('#activationTelegram').textContent =
+      descriptions[data.telegram_test] || descriptions.untested;
+  }
+
+  async function requestActivation(action) {
+    if (activationBusy) return;
+    activationBusy = true;
+    updateActivationControls();
+    const message = activation.querySelector('#activationMessage');
+    message.textContent = '';
+    try {
+      const submitted = {coverage_revision: activationData?.coverage_revision,
+        trajectory: trajectory.checked, direction: direction.checked};
+      const options = action === 'status' ? {cache: 'no-store'} : {method: 'POST',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify(submitted)};
+      const response = await fetch('/activation/' + action, options);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Falha ao consultar a ativação.');
+      paintActivation(data);
+      if (action === 'checks') message.textContent = 'Checklist do instalador salvo.';
+      if (action === 'enable') message.textContent = 'Ativação salva.';
+    } catch (error) {
+      message.textContent = error.message || 'Falha ao consultar a ativação.';
+    } finally {
+      activationBusy = false;
+      updateActivationControls();
+    }
+  }
+
+  activation.addEventListener('click', event => {
+    const button = event.target.closest('[data-activation]');
+    if (button) requestActivation(button.dataset.activation);
+  });
+  activationChecks.addEventListener('change', updateActivationControls);
 
   const sourcePanel = document.createElement('section');
   sourcePanel.id = 'sourceStep';
@@ -84,7 +195,25 @@
   areaLayout.className = 'area-layout';
   const areaEditor = document.createElement('div');
   areaEditor.className = 'area-editor';
-  areaEditor.append(analysis, coordinates);
+  const doorEditor = document.createElement('section');
+  doorEditor.className = 'form-panel door-editor';
+  doorEditor.hidden = true;
+  doorEditor.innerHTML = `
+    <h3>Porta</h3>
+    <p id="door-progress" role="status"></p>
+    <div class="actions">
+      <button type="button" class="secondary" data-door="edit">Configurar Entrada e Saída</button>
+      <button type="button" class="secondary" data-door="back">Voltar para Entrada</button>
+      <button type="button" class="secondary" data-door="back-area">Voltar para área</button>
+      <button type="button" class="secondary" data-door="edit-exit">Editar Saída</button>
+      <button type="button" class="secondary" data-door="reuse">Reaproveitar área da entrada</button>
+      <button type="button" class="secondary" data-door="undo">Desfazer desenho</button>
+      <button type="button" class="secondary" data-door="skip">Pular entrada</button>
+      <button type="button" class="secondary" data-door="cancel">Cancelar edição da porta</button>
+      <button type="button" data-door="confirm">Confirmar área</button>
+      <button type="button" data-door="finish">Concluir porta</button>
+    </div>`;
+  areaEditor.append(analysis, coordinates, doorEditor);
   const previewColumn = document.createElement('div');
   previewColumn.className = 'preview-column';
   previewColumn.appendChild(preview);
@@ -118,6 +247,319 @@
   formTitle.after(steps);
 
   let activeStep = 1;
+  let doorDraft = null;
+  let doorDirection = 'entrance';
+  let doorStage = 'area';
+  let doorCandidate = null;
+  let sharedDoorArea = false;
+  let dragStart = null;
+  const zoneType = document.getElementById('zoneType');
+  const zoneCanvas = document.getElementById('zone');
+  const doorProgress = document.getElementById('door-progress');
+  const doorButtons = Object.fromEntries(Array.from(doorEditor.querySelectorAll('[data-door]'))
+    .map(button => [button.dataset.door, button]));
+  const directionName = {entrance: 'Entrada', exit: 'Saída'};
+
+  function selectedDoor() {
+    const zone = configuredZones[currentZoneIndex()];
+    return zone?.type === 'door' ? zone : null;
+  }
+
+  function showDoorEditor(message) {
+    const door = selectedDoor();
+    doorEditor.hidden = !door;
+    areaEditor.classList.toggle('editing-door', Boolean(door));
+    zoneType.disabled = Boolean(doorDraft);
+    if (!door) return;
+    const editing = Boolean(doorDraft);
+    const drawing = editing && doorStage !== 'review';
+    for (const button of Object.values(doorButtons)) button.hidden = true;
+    doorButtons.edit.hidden = editing;
+    doorButtons.cancel.hidden = !editing;
+    doorButtons.back.hidden = !editing || (doorDirection === 'entrance' && doorStage !== 'review');
+    doorButtons.reuse.hidden = !drawing || doorDirection !== 'exit' || !doorDraft?.entrance?.arrow;
+    doorButtons.undo.hidden = !drawing;
+    doorButtons.undo.disabled = !doorCandidate;
+    doorButtons['back-area'].hidden = !drawing || doorStage !== 'arrow';
+    doorButtons['edit-exit'].hidden = !editing || doorStage !== 'review';
+    doorButtons.skip.hidden = !drawing;
+    doorButtons.skip.textContent = 'Pular ' + directionName[doorDirection].toLowerCase();
+    doorButtons.skip.disabled = doorDirection === 'exit' && !doorDraft?.entrance?.arrow;
+    doorButtons.confirm.hidden = !drawing;
+    doorButtons.confirm.disabled = !doorCandidate;
+    doorButtons.confirm.textContent = doorStage === 'area' ? 'Confirmar área' : 'Confirmar sentido';
+    doorButtons.finish.hidden = !editing || doorStage !== 'review';
+    if (message) doorProgress.textContent = message;
+    else if (!editing) {
+      const directions = door.directions || {};
+      doorProgress.textContent = Object.keys(directions).length
+        ? Object.keys(directions).map(direction => directionName[direction]).join(' e ')
+        : 'Configure pelo menos um sentido para esta porta.';
+    } else if (doorStage === 'review') {
+      doorProgress.textContent = 'Confira as setas e conclua a porta. Salve a câmera para aplicar a alteração.';
+    } else {
+      doorProgress.textContent = directionName[doorDirection] + (doorStage === 'area'
+        ? ' · Arraste na imagem para desenhar a área e confirme.'
+        : ' · Arraste de onde a pessoa vem para onde ela vai. Mantenha a seta dentro da área.');
+    }
+  }
+
+  function beginDoorDirection(direction) {
+    doorDirection = direction;
+    doorStage = 'area';
+    doorCandidate = doorDraft[direction]?.coordinates?.slice() || null;
+    dragStart = null;
+    showDoorEditor();
+    drawZone();
+  }
+
+  function reuseEntranceArea() {
+    const {coordinates: bounds, arrow: [ax, ay, bx, by]} = doorDraft.entrance;
+    doorDraft.exit = {coordinates: bounds.slice(), arrow: [bx, by, ax, ay]};
+    doorCandidate = bounds.slice();
+    doorStage = 'area';
+    sharedDoorArea = true;
+  }
+
+  function confirmDoorStep() {
+    if (doorStage === 'area') {
+      const previous = doorDraft[doorDirection];
+      const sameArea = JSON.stringify(previous?.coordinates) === JSON.stringify(doorCandidate);
+      doorDraft[doorDirection] = {coordinates: doorCandidate};
+      doorCandidate = sameArea ? previous?.arrow || null : null;
+      doorStage = 'arrow';
+    } else {
+      doorDraft[doorDirection].arrow = doorCandidate;
+      if (doorDirection === 'entrance') {
+        beginDoorDirection('exit');
+        if (sharedDoorArea) {
+          reuseEntranceArea();
+          showDoorEditor();
+          drawZone();
+        }
+        return;
+      }
+      doorCandidate = null;
+      doorStage = 'review';
+    }
+    showDoorEditor();
+    drawZone();
+  }
+
+  doorEditor.addEventListener('click', event => {
+    const button = event.target.closest('[data-door]');
+    if (!button || button.disabled) return;
+    const door = selectedDoor();
+    switch (button.dataset.door) {
+      case 'edit':
+        doorDraft = JSON.parse(JSON.stringify(door.directions || {}));
+        sharedDoorArea = Boolean(doorDraft.entrance && doorDraft.exit &&
+          JSON.stringify(doorDraft.entrance.coordinates) === JSON.stringify(doorDraft.exit.coordinates) &&
+          JSON.stringify(doorDraft.entrance.arrow.slice(2).concat(doorDraft.entrance.arrow.slice(0, 2))) ===
+            JSON.stringify(doorDraft.exit.arrow));
+        beginDoorDirection('entrance');
+        return;
+      case 'back':
+        beginDoorDirection('entrance');
+        return;
+      case 'back-area':
+        beginDoorDirection(doorDirection);
+        return;
+      case 'edit-exit':
+        beginDoorDirection('exit');
+        return;
+      case 'reuse':
+        reuseEntranceArea();
+        break;
+      case 'undo':
+        doorCandidate = null;
+        break;
+      case 'skip':
+        delete doorDraft[doorDirection];
+        sharedDoorArea = false;
+        if (doorDirection === 'entrance') {
+          beginDoorDirection('exit');
+          return;
+        }
+        doorCandidate = null;
+        doorStage = 'review';
+        break;
+      case 'confirm':
+        confirmDoorStep();
+        return;
+      case 'finish': {
+        const directions = Object.fromEntries(Object.entries(doorDraft).filter(([, value]) => value.arrow));
+        if (!Object.keys(directions).length) {
+          showDoorEditor('Confirme pelo menos um sentido antes de concluir.');
+          return;
+        }
+        if (directions.entrance && directions.exit &&
+            JSON.stringify(directions.entrance.coordinates) === JSON.stringify(directions.exit.coordinates)) {
+          const [ax, ay, bx, by] = directions.entrance.arrow;
+          const [cx, cy, dx, dy] = directions.exit.arrow;
+          if ((bx - ax) * (dx - cx) + (by - ay) * (dy - cy) >= 0) {
+            showDoorEditor('Na mesma área, Entrada e Saída precisam apontar para lados opostos. Volte e confira as setas.');
+            return;
+          }
+        }
+        door.directions = directions;
+        door.coordinates = (directions.entrance || directions.exit).coordinates;
+        door.coordinates.forEach((value, index) => {
+          form.elements[['x1', 'y1', 'x2', 'y2'][index]].value = value;
+        });
+        doorDraft = null;
+        syncZones();
+        break;
+      }
+      case 'cancel':
+        doorDraft = null;
+        doorCandidate = null;
+        dragStart = null;
+        break;
+    }
+    showDoorEditor();
+    drawZone();
+  });
+
+  function pointerPoint(event) {
+    const bounds = zoneCanvas.getBoundingClientRect();
+    const clamp = value => Math.max(0, Math.min(1, value));
+    return [clamp((event.clientX - bounds.left) / bounds.width),
+            clamp((event.clientY - bounds.top) / bounds.height)];
+  }
+
+  // Door drawings are handled here before the legacy rectangle editor sees the mouse event.
+  for (const type of ['mousedown', 'mouseup']) {
+    zoneCanvas.addEventListener(type, event => {
+      if (!selectedDoor()) return;
+      event.stopImmediatePropagation();
+      if (!doorDraft || doorStage === 'review' || event.button !== 0) return;
+      if (type === 'mousedown') {
+        dragStart = pointerPoint(event);
+        return;
+      }
+      if (!dragStart) return;
+      const [ax, ay] = dragStart;
+      const [bx, by] = pointerPoint(event);
+      dragStart = null;
+      if (doorStage === 'area') {
+        if (Math.abs(ax - bx) < .01 || Math.abs(ay - by) < .01) {
+          showDoorEditor('Desenhe uma área maior.');
+          return;
+        }
+        doorCandidate = [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+      } else {
+        const [x1, y1, x2, y2] = doorDraft[doorDirection].coordinates;
+        const inside = (x, y) => x >= x1 && x <= x2 && y >= y1 && y <= y2;
+        if (!inside(ax, ay) || !inside(bx, by) || Math.hypot(bx - ax, by - ay) < .01) {
+          showDoorEditor('Desenhe uma seta com as duas pontas dentro da área.');
+          return;
+        }
+        doorCandidate = [ax, ay, bx, by];
+      }
+      if (doorDirection === 'exit') sharedDoorArea = false;
+      showDoorEditor();
+      drawZone();
+    }, true);
+  }
+  zoneCanvas.addEventListener('mouseleave', () => { dragStart = null; });
+
+  function drawDoorGate(gate, direction, name) {
+    const {width, height} = zoneCanvas;
+    const ctx = zoneCanvas.getContext('2d');
+    const [x1, y1, x2, y2] = gate.coordinates.map((value, index) => value * (index % 2 ? height : width));
+    ctx.save();
+    ctx.strokeStyle = ctx.fillStyle = direction === 'entrance' ? '#2e90fa' : '#f04438';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    if (gate.arrow) {
+      const [ax, ay, bx, by] = gate.arrow.map((value, index) => value * (index % 2 ? height : width));
+      const angle = Math.atan2(by - ay, bx - ax);
+      const nx = -Math.sin(angle), ny = Math.cos(angle);
+      const mx = (ax + bx) / 2, my = (ay + by) / 2;
+      const diagonal = Math.hypot(width, height);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x1, y1, x2 - x1, y2 - y1);
+      ctx.clip();
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(mx - nx * diagonal, my - ny * diagonal);
+      ctx.lineTo(mx + nx * diagonal, my + ny * diagonal);
+      ctx.stroke();
+      ctx.restore();
+      const offset = 6;
+      const endX = bx + nx * offset, endY = by + ny * offset;
+      ctx.beginPath();
+      ctx.moveTo(ax + nx * offset, ay + ny * offset);
+      ctx.lineTo(endX, endY);
+      ctx.lineTo(endX - 10 * Math.cos(angle - .55), endY - 10 * Math.sin(angle - .55));
+      ctx.moveTo(endX, endY);
+      ctx.lineTo(endX - 10 * Math.cos(angle + .55), endY - 10 * Math.sin(angle + .55));
+      ctx.stroke();
+      ctx.font = 'bold 13px sans-serif';
+      ctx.fillText(name + ' · ' + directionName[direction], Math.max(2, x1), Math.max(14, y1 - (direction === 'entrance' ? 20 : 5)));
+    }
+    ctx.restore();
+  }
+
+  const originalDrawZone = window.drawZone;
+  window.drawZone = function () {
+    originalDrawZone();
+    for (const zone of configuredZones) {
+      if (zone.type !== 'door') continue;
+      const editing = zone === selectedDoor() && doorDraft;
+      const directions = editing ? {...doorDraft} : zone.directions || {};
+      if (editing && doorCandidate && doorStage !== 'review') {
+        directions[doorDirection] = doorStage === 'area'
+          ? {coordinates: doorCandidate}
+          : {...doorDraft[doorDirection], arrow: doorCandidate};
+      }
+      for (const [direction, gate] of Object.entries(directions)) drawDoorGate(gate, direction, zone.name || 'Porta');
+    }
+  };
+  const originalSelectZone = window.selectZone;
+  window.selectZone = function (index, syncCurrent) {
+    const result = originalSelectZone(index, syncCurrent);
+    showDoorEditor();
+    return result;
+  };
+  const originalSetZones = window.setZones;
+  window.setZones = function (zones) {
+    doorDraft = null;
+    doorCandidate = null;
+    dragStart = null;
+    return originalSetZones(zones);
+  };
+  zoneType.addEventListener('change', () => showDoorEditor());
+  analysis.addEventListener('click', event => {
+    if (doorDraft && event.target.closest('.zone-chip, #addZoneButton, #removeZoneButton')) {
+      event.stopImmediatePropagation();
+      showDoorEditor('Conclua ou cancele a edição desta porta antes de trocar de área.');
+    }
+  }, true);
+
+  function doorsReady() {
+    if (doorDraft) {
+      showDoorEditor('Conclua ou cancele a edição desta porta antes de continuar.');
+      return false;
+    }
+    const incomplete = configuredZones.findIndex(zone =>
+      zone.type === 'door' && !Object.keys(zone.directions || {}).length);
+    if (incomplete < 0) return true;
+    window.selectZone(incomplete);
+    showDoorEditor('Configure pelo menos um sentido para esta porta antes de continuar.');
+    return false;
+  }
+
+  const originalValidateSave = window.validateSave;
+  window.validateSave = function () {
+    if (!doorsReady()) {
+      setStep(2);
+      return false;
+    }
+    return originalValidateSave();
+  };
   const panels = [sourcePanel, areasPanel, reviewPanel];
   const sourceHelp = document.getElementById('sourceHelp');
   const sourceDescriptions = {
@@ -174,6 +616,7 @@
   }
 
   function setStep(number) {
+    if (number === 3 && !doorsReady()) return;
     if (number > 1 && !connected()) {
       activeStep = 1;
       connectionState.classList.add('needs-test');
@@ -204,6 +647,9 @@
       button.classList.toggle('is-active', button.dataset.section === section);
       button.setAttribute('aria-current', button.dataset.section === section ? 'page' : 'false');
     });
+    const showActivation = section === 'activation';
+    if (showActivation && activation.hidden) requestActivation('status');
+    activation.hidden = !showActivation;
   }
 
   navigation.addEventListener('click', event => {

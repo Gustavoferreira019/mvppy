@@ -43,6 +43,8 @@ class EventEngine:
 
             matching_zones = []
             for configured_zone in self.zones:
+                if configured_zone.get("type") == "door":
+                    continue
                 coordinates = configured_zone.get("coordinates", self.zone)
                 zx1, zy1, zx2, zy2 = [float(value) for value in coordinates]
                 candidate = (zx1 * width, zy1 * height, zx2 * width, zy2 * height)

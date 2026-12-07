@@ -10,6 +10,18 @@ main>.intro{font-size:15px;margin-bottom:22px!important}
 .primary-nav button:hover,.primary-nav a:hover{background:#edf2ff;color:var(--brand);transform:none}
 .primary-nav button.is-active{background:#e8eeff;border-color:#cbd8ff;color:var(--brand-strong)}
 .primary-nav a{margin-left:auto}
+#activationSection[hidden]{display:none}
+#activationSection h2,#activationSection h3,#activationSection p{margin:0}
+#activationState,#activationTelegram{color:#415577;margin-top:6px!important}
+#activationRoles{list-style:none;padding:0;margin:10px 0 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+#activationRoles li{display:grid;gap:4px;padding:12px;background:#f8fafc;border:1px solid var(--border);border-radius:9px}
+#activationRoles li[data-covered="true"]{border-color:#a6dac1}
+#activationRoles span{color:#415577;font-size:13px;overflow-wrap:anywhere}
+#activationChecks,.activation-telegram{padding:14px;border:1px solid var(--border);border-radius:9px}
+#activationChecks label{display:flex;align-items:flex-start;gap:8px;margin:0 0 10px}
+#activationChecks input{width:1rem;height:1rem;flex:0 0 auto;margin:2px 0}
+#activationSection .actions{display:flex;flex-wrap:wrap;gap:8px}
+#activationSection button:disabled{opacity:.55;cursor:default;transform:none}
 #cameraForm{gap:20px!important}
 #cameraForm>h2{margin:2px 0 0!important;font-size:22px;color:var(--ink)}
 .step-navigation{display:flex;gap:0;width:100%;border:1px solid var(--border);border-radius:12px;background:var(--surface);overflow:hidden}
@@ -45,6 +57,9 @@ main>.intro{font-size:15px;margin-bottom:22px!important}
 .wizard-next{background:#4169e1;color:#fff}
 .area-layout{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(320px,.92fr);gap:18px;align-items:start;min-width:0}
 .area-editor{display:grid;gap:17px;min-width:0}
+.area-editor.editing-door #coordinatesPanel,.door-editor[hidden],.door-editor button[hidden]{display:none!important}
+.door-editor{display:grid;gap:10px;padding:16px;border:1px solid var(--border);border-radius:12px;background:var(--surface)}
+.door-editor h3,.door-editor p{margin:0}
 .preview-column{min-width:0;position:sticky;top:18px}
 #analysisSettings,#coordinatesPanel,#recordingSettings{margin:0;min-width:0}
 #previewSection{padding:18px;border:1px solid var(--border);border-radius:14px;background:var(--surface)}

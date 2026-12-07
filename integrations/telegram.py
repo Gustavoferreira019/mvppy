@@ -13,6 +13,8 @@ import requests
 import yaml
 
 from .outbox import NotificationOutbox
+from .activation_probe import PREFIX, confirm_probe, local_database
+from monitoring_activation import direct_destination
 from recording.review import CASE_ID, case_path, read_available_case, review_case
 
 
@@ -51,9 +53,11 @@ class DeliveryError(RuntimeError):
 class TelegramNotifier:
     # Optional observability.metrics.MetricsLog, set by the core.
     metrics = None
+    delivery_allowed = None
 
     def __init__(self, chat_id, token_env="VIGILAI_TELEGRAM_BOT_TOKEN", outbox_path=None,
-                 config_path=None, store_name="", reviewer_id="", review_directory=None):
+                 config_path=None, store_name="", reviewer_id="", review_directory=None,
+                 delivery_allowed=None):
         self.chat_id = str(chat_id).strip()
         self.token_env = str(token_env).strip()
         if not self.chat_id:
@@ -65,6 +69,7 @@ class TelegramNotifier:
         self.store_name = str(store_name).strip()[:80]
         self.reviewer_id = str(reviewer_id).strip()
         self.review_directory = Path(review_directory) if review_directory else None
+        self.delivery_allowed = delivery_allowed
         self.stop_event = Event()
         self.wakeup = Event()
         self.worker_error = None
@@ -251,6 +256,15 @@ class TelegramNotifier:
 
     def _handle_callback(self, callback):
         callback_id = str(callback.get("id") or "")
+        if str(callback.get("data") or "").startswith(PREFIX) and self.config_path is not None:
+            try:
+                current = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
+                destination, _, _, _ = direct_destination(current)
+                with local_database(self.config_path.parent.parent) as db:
+                    answer = confirm_probe(db, "local", destination, callback)
+            except (OSError, yaml.YAMLError):
+                answer = "Configuração indisponível. Tente novamente."
+            return self._answer_callback(callback_id, answer)
         match = REVIEW_CALLBACK.fullmatch(str(callback.get("data") or ""))
         if not match:
             self._answer_callback(callback_id, "Ação não reconhecida.")
@@ -336,8 +350,12 @@ class TelegramNotifier:
     def process_pending(self):
         """Process all currently due jobs; useful for startup and diagnostics."""
         processed = 0
+        if self.delivery_allowed is not None and not self.delivery_allowed():
+            return processed
         self.outbox.summarize_overflow(self.chat_id)
-        while (job := self.outbox.next_due()) is not None:
+        while (self.delivery_allowed is None or self.delivery_allowed()) and (
+            job := self.outbox.next_due()
+        ) is not None:
             try:
                 message_id = self._deliver(job)
                 self.outbox.delivered(job["key"], message_id)

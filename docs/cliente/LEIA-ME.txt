@@ -1,5 +1,5 @@
 VIGIL.AI — MANUAL DO USUÁRIO
-Versão Alpha 0.4.0
+Versão Alpha 0.4.1
 
 1. SOBRE O VIGIL.AI
 
@@ -70,7 +70,7 @@ Na edição:
 - a fonte vinculada aparece em modo somente leitura;
 - o nome, a zona e os segundos antes/depois podem ser alterados;
 - a prévia mostra a área monitorada salva;
-- **Abrir monitoramento** abre a janela de vídeo daquela câmera;
+- **Abrir monitoramento** abre o vídeo ao vivo daquela câmera em outra aba do navegador;
 - **Salvar configuração** aplica a alteração sem reiniciar o programa;
 - **Excluir câmera** remove o cadastro e libera a fonte para novo uso.
 
@@ -80,7 +80,7 @@ O cartão mostra **Ativa** quando o processo principal está acompanhando aquela
 
 6. MONITORAMENTO E PRÉVIA
 
-O botão **Abrir monitoramento** aparece somente quando uma câmera cadastrada está aberta para edição. A janela de vídeo pode ser fechada pelo X ou pela tecla Q; isso fecha apenas a visualização. O processo continua analisando a fonte e gravando eventos.
+O botão **Abrir monitoramento** aparece quando uma câmera cadastrada está aberta para edição. Na aba de vídeo ao vivo, use **Mostrar marcações** para alternar entre a imagem com áreas e detecções desenhadas e a imagem limpa. Fechar a aba ou ocultar as marcações não interrompe a análise nem a gravação.
 
 Quando o painel estiver consultando uma câmera que já está sendo usada pelo monitoramento, ele não abre uma segunda conexão:
 
@@ -92,7 +92,7 @@ Quando o painel estiver consultando uma câmera que já está sendo usada pelo m
 
 Cada câmera possui suas próprias detecções e áreas. A configuração de uma câmera não altera as outras. Uma área é um retângulo desenhado na prévia, salvo em coordenadas de 0 a 1; por isso ela continua na mesma posição mesmo que a resolução do vídeo mude.
 
-O VIGIL.AI cria um evento quando o centro de uma classe selecionada entra em qualquer área configurada para aquela câmera. Enquanto o mesmo objeto permanece na área, ele não gera eventos repetidos. Se sair e entrar novamente, o sistema respeita o intervalo de proteção configurado para os eventos.
+Nas áreas comuns, o VIGIL.AI pode criar um evento quando o centro de uma classe selecionada entra no retângulo. Enquanto o mesmo objeto permanece na área, ele não gera eventos repetidos. A área **Porta** usa o cruzamento observado no sentido da seta.
 
 Inclua somente os locais que devem ser observados. Evite calçadas, portas ou áreas de circulação normal quando elas não fizerem parte do objetivo. Se duas áreas se sobrepõem, o sistema registra a passagem por ambas.
 
@@ -116,9 +116,25 @@ Os tipos servem para organizar e identificar as áreas na prévia:
 - **Produtos:** prateleira, expositor ou ponto de mercadorias;
 - **Totem:** área do autoatendimento;
 - **Entrada:** ponto de acesso ao ambiente;
-- **Saída:** ponto de saída do ambiente.
+- **Saída (área):** estima a saída quando a pessoa passa pela área e deixa de ser vista.
+- **Porta:** registra Entrada, Saída ou ambos quando observa o cruzamento no sentido configurado.
 
-Os tipos identificam e colorem as áreas na prévia. **Produtos**, **Totem** e **Saída** também alimentam as regras experimentais de possíveis ocorrências. Configure a área Produtos sobre o expositor, Totem sobre o lugar onde a pessoa usa o autoatendimento e Saída sobre a passagem final. Entrada e Área de interesse ajudam a descrever o percurso e registrar eventos comuns.
+Para configurar uma **Porta**, escolha esse tipo e clique em **Configurar Entrada e Saída**. Na etapa **Entrada**, arraste na imagem para desenhar a área e confirme. Depois desenhe a seta apontando para dentro e confirme o sentido. Na etapa **Saída**, repita com a seta apontando para fora ou escolha **Reaproveitar área da entrada** para usar o mesmo retângulo e inverter a seta. Confira e confirme o desenho e a direção.
+
+É possível pular um dos sentidos. Se a Entrada foi pulada, a Saída precisa ser confirmada. Use **Voltar para Entrada** ou **Voltar para área** para corrigir uma etapa. Depois clique em **Concluir porta** e salve a câmera. Para editar, selecione a porta salva na prévia da câmera e abra novamente **Configurar Entrada e Saída**. Cada porta física pode ter seu próprio cadastro, inclusive quando duas portas aparecem na mesma câmera.
+
+A linha perpendicular no meio da seta marca onde a passagem é avaliada. A câmera precisa enxergar a pessoa dos dois lados da linha. Aproximar-se e voltar, ou desaparecer antes de cruzar, não confirma uma passagem. Uma saída observada é avaliada com os demais indícios da própria visita. Se várias câmeras observarem a mesma porta, configure a Porta direcional no melhor ângulo para evitar contagem duplicada.
+
+Os tipos identificam e colorem as áreas na prévia. **Produtos**, **Totem** e a saída observada em **Porta** ou **Saída (área)** alimentam as regras experimentais de possíveis ocorrências. Configure Produtos sobre o expositor e Totem onde a pessoa usa o autoatendimento. Para a passagem final, escolha Porta se a câmera enxerga o cruzamento nos dois lados. Entrada (área) e Área de interesse ajudam a descrever o percurso e registrar eventos comuns.
+
+Ativação da loja
+
+1. Abra **Ativação da loja** e confira a cobertura de Entrada, Produtos, Totem e Saída. Uma câmera pode cobrir todas as funções. Para os acessos, configure áreas do tipo **Porta**, com a área e a seta confirmadas em cada sentido que ela cobre.
+2. Faça o percurso real na loja e confira nos eventos de detecção se o sistema registrou a entrada e a saída no sentido correto. Confirme os dois itens do checklist do instalador e clique em **Salvar checklist**.
+3. Na aba **Telegram**, vincule o grupo e indique a pessoa responsável pela revisão. Volte à ativação e clique em **Enviar clipe de teste**. A pessoa responsável deve abrir o vídeo de teste e tocar em **Confirmar revisão do teste** no grupo em até 30 minutos.
+4. Clique em **Atualizar checklist** e depois em **Ativar loja**. Até a ativação, as câmeras, as prévias e os eventos de detecção ficam disponíveis para instalação. A geração de possíveis ocorrências e o envio de alertas ao cliente aguardam a ativação.
+
+Mudanças nas áreas ou setas da cobertura exigem um novo teste de percurso. Um novo vínculo do Telegram ou a troca da conta responsável exige outro clipe de teste. Renomear uma câmera, reiniciar o programa e quedas temporárias da câmera ou da internet preservam as confirmações. Ao atualizar uma instalação já configurada que ainda não passou pelo checklist, conclua a ativação para liberar ocorrências e alertas.
 
 Para trabalhar com mais de uma área, clique em **Adicionar outra área**. Selecione a etiqueta da área para editar seus dados. Use **Excluir área selecionada** para removê-la. A câmera precisa manter pelo menos uma área monitorada. Depois de salvar, as áreas aparecem na janela de monitoramento. O MP4 salvo atualmente não mostra essas marcações.
 
@@ -199,7 +215,7 @@ Os vídeos e as credenciais ficam localmente nesta versão. Na versão instalada
 
 11. LIMITAÇÕES DA VERSÃO ALPHA
 
-Esta versão possui envio opcional para Telegram após configuração técnica. Ainda não possui processamento em nuvem, autenticação de usuários no painel, atualização automática ou remota ou confirmação automática de furto. Na versão instalada, a janela de vídeo local não é exibida, porque o núcleo roda como serviço; use as prévias do painel.
+Esta versão possui envio opcional para Telegram após configuração técnica. Ainda não possui processamento em nuvem, autenticação de usuários no painel, atualização automática ou remota ou confirmação automática de furto. Na versão instalada, abra o vídeo ao vivo no navegador pelo botão **Abrir monitoramento**.
 
 12. SUPORTE PARA TESTE
 

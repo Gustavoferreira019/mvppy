@@ -46,7 +46,8 @@ class HubClient:
 class HubTelegramNotifier(TelegramNotifier):
     """Uses the existing local outbox; a single hub owns the bot and callbacks."""
 
-    def __init__(self, *, outbox_path, config_path, store_name, review_directory, client=None):
+    def __init__(self, *, outbox_path, config_path, store_name, review_directory, client=None,
+                 delivery_allowed=None):
         self.client = client or HubClient()
         self.chat_id = ""
         self.store_name = str(store_name).strip()[:80]
@@ -56,6 +57,8 @@ class HubTelegramNotifier(TelegramNotifier):
         self.outbox = NotificationOutbox(outbox_path)
         self.binding_key = f"hub_binding:{self.client.installation_id}"
         self.chat_id = self.outbox.state_value(self.binding_key)
+        self.activation_status = {}
+        self.delivery_allowed = delivery_allowed
         self.stop_event = Event()
         self.wakeup = Event()
         self.worker_error = None
@@ -122,6 +125,7 @@ class HubTelegramNotifier(TelegramNotifier):
                 if binding != self.chat_id:
                     self.outbox.set_state_value(self.binding_key, binding)
                     self.chat_id = binding
+                self.activation_status = status
                 if not self.chat_id:
                     self.stop_event.wait(5)
                     continue

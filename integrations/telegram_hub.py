@@ -24,6 +24,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 
+from .activation_probe import PREFIX, confirm_probe, forget, prepare, proof, send_probe, test_document
+from monitoring_activation import revision
+
 from .telegram import CLIPS_COMMAND
 
 
@@ -75,7 +78,9 @@ class TelegramHub:
         if "created_at" not in {column[1] for column in self.db.execute("PRAGMA table_info(state)")}:
             self.db.execute("ALTER TABLE state ADD COLUMN created_at REAL")
             self.db.execute("UPDATE state SET created_at=? WHERE key LIKE 'clips:%'", (time.time(),))
+        prepare(self.db)
         self.db.commit()
+        self.state_directory = Path(database).parent
         self.bot_username = ""
 
     def authenticate(self, installation_id, key):
@@ -101,11 +106,27 @@ class TelegramHub:
 
     def status(self, installation_id):
         with self.lock:
-            row = self.db.execute("SELECT store_name,chat_id,chat_title,linked_at FROM installations WHERE installation_id=?",
+            row = self.db.execute("SELECT store_name,chat_id,chat_title,linked_at,reviewer_id FROM installations WHERE installation_id=?",
                                   (installation_id,)).fetchone()
+            destination = revision([row[3], row[4]]) if row and row[3] and row[4] else ""
+            test = proof(self.db, installation_id, destination)
         return {"linked": bool(row and row[1]), "store_name": row[0] if row else "",
                 "chat_title": row[2] if row and row[1] else "",
-                "binding": str(row[3]) if row and row[3] else ""}
+                "binding": str(row[3]) if row and row[3] else "",
+                "reviewer_id": row[4] if row and row[1] else "", "activation_test": test}
+
+    def activation_test(self, installation_id):
+        document = test_document(self.state_directory)
+        with self.lock, self.db:
+            row = self.db.execute("SELECT chat_id, reviewer_id, linked_at FROM installations WHERE installation_id=?",
+                                  (installation_id,)).fetchone()
+            if not row or not all(row):
+                raise HubError("Vincule o grupo e indique o responsável pela revisão.")
+            chat, reviewer, binding = row
+            destination = revision([binding, reviewer])
+            if proof(self.db, installation_id, destination) != "confirmed":
+                send_probe(self.db, installation_id, destination, chat, reviewer, self.bot_request, document)
+        return self.status(installation_id)
 
     def update_store(self, installation_id, store_name):
         name = " ".join(str(store_name).split())
@@ -142,6 +163,7 @@ class TelegramHub:
             self.db.execute("UPDATE installations SET chat_id=NULL,chat_title=NULL,linked_at=NULL,reviewer_id=NULL "
                             "WHERE installation_id=?", (installation_id,))
             self.db.execute("DELETE FROM enrollments WHERE installation_id=?", (installation_id,))
+            forget(self.db, installation_id)
 
     def handle_message(self, message):
         chat = message.get("chat") or {}
@@ -206,6 +228,8 @@ class TelegramHub:
                 return False
             self.db.execute("UPDATE installations SET reviewer_id=? WHERE installation_id=?",
                             (str(target["id"]), installation_id))
+            if str(target["id"]) != reviewer_id:
+                forget(self.db, installation_id)
         self.bot_request("sendMessage", {"chat_id": chat_id, "text": "VIGIL.AI · Conta responsável pela revisão definida."})
         return True
 
@@ -288,6 +312,16 @@ class TelegramHub:
         message = callback.get("message") or {}
         chat_id = str((message.get("chat") or {}).get("id") or "")
         sender_id = str((callback.get("from") or {}).get("id") or "")
+        if str(callback.get("data") or "").startswith(PREFIX):
+            answer = "Grupo sem vínculo para o teste."
+            with self.lock, self.db:
+                row = self.db.execute("SELECT installation_id, linked_at, reviewer_id FROM installations "
+                                      "WHERE chat_id=?", (chat_id,)).fetchone()
+                if row and row[1] and row[2]:
+                    answer = confirm_probe(self.db, row[0], revision([row[1], row[2]]), callback)
+            if callback.get("id"):
+                self.bot_request("answerCallbackQuery", {"callback_query_id": callback["id"], "text": answer})
+            return
         answer = "Caso ou grupo não reconhecido."
         if match and chat_id and sender_id:
             installation_id, case_id, decision = match.groups()
@@ -412,6 +446,8 @@ def handler_class(hub):
                     result = hub.send(installation_id, data)
                 elif self.path == "/v1/store-name":
                     result = hub.update_store(installation_id, data.get("store_name"))
+                elif self.path == "/v1/activation-test":
+                    result = hub.activation_test(installation_id)
                 elif self.path == "/v1/clip-ack":
                     with hub.lock, hub.db:
                         binding = hub.status(installation_id)["binding"]

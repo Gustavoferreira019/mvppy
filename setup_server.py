@@ -6,7 +6,6 @@ Execute com `python setup_server.py` e abra http://127.0.0.1:8765.
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
-import hashlib
 import json
 import logging
 import os
@@ -23,6 +22,7 @@ import numpy as np
 import yaml
 from config import load_config as load_yaml_config
 from capture.source import SourceFailure, is_network_source, open_source, probe_source as safe_probe_source, safe_release
+from events.door_crossing import normalize_door
 from capture.redaction import install_log_redaction, redact_text
 from recording.review import (case_directory, case_expiry_at, case_path, delete_case, export_case,
                               list_cases, preserve_case, read_available_case, review_case)
@@ -32,8 +32,10 @@ from integrations.rtmp_ingest import RtmpIngestManager, read_url, suggested_lan_
 from integrations.telegram_pairing import TelegramPairing, TelegramPairingError, TOKEN_ENV
 from integrations.telegram_hub_client import HubClient
 from integrations.telegram import DeliveryError
+from integrations.activation_probe import local_database, proof, send_probe, test_document
+from monitoring_activation import LOCK as ACTIVATION_LOCK, StoreActivation, direct_destination, hub_destination
 from observability.logging_setup import configure_logging
-from runtime_paths import load_environment_file, resolve_data_dir
+from runtime_paths import live_frame_path, load_environment_file, resolve_data_dir
 
 # APP_ROOT serve os arquivos do programa em desenvolvimento (ui/, MediaMTX);
 # ROOT é a pasta de dados: configuração, gravações, filas e logs.
@@ -85,12 +87,37 @@ TELEGRAM_PAIRING = TelegramPairing()
 
 def save_config(config):
     """Persist configuration atomically so a close cannot leave partial YAML."""
-    temporary = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.tmp")
-    temporary.write_text(
-        yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
-    temporary.replace(CONFIG_PATH)
+    with ACTIVATION_LOCK:
+        temporary = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.tmp")
+        temporary.write_text(
+            yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        StoreActivation(ROOT).invalidate_coverage(config)
+        temporary.replace(CONFIG_PATH)
+
+
+def activation_telegram(config, *, send=False):
+    if os.environ.get("VIGILAI_HUB_URL"):
+        client = HubClient()
+        status = client.request("POST", "/v1/activation-test", {}, timeout=25) if send else (
+            client.request("GET", "/v1/status", timeout=5)
+        )
+        return hub_destination(client, status), status.get("activation_test", "untested")
+    destination, chat, reviewer, token_env = direct_destination(config)
+    if not destination:
+        if send:
+            raise ValueError("Vincule o grupo e indique o responsável pela revisão.")
+        return "", "unlinked"
+    with local_database(ROOT) as db:
+        status = proof(db, "local", destination)
+        if send and status != "confirmed":
+            def request(method, data, files):
+                return TELEGRAM_PAIRING.request(method, data, files, token_env=token_env)
+
+            send_probe(db, "local", destination, chat, reviewer, request, test_document(ROOT / "state"))
+            status = "pending"
+    return destination, status
 
 
 def issue_preview_authorization(source):
@@ -127,8 +154,7 @@ def runtime_status():
 
 
 def runtime_preview_path(camera_name):
-    key = hashlib.sha1(str(camera_name).encode("utf-8")).hexdigest()
-    return RUNTIME_PREVIEW_DIR / f"{key}.jpg"
+    return live_frame_path(RUNTIME_PREVIEW_DIR, camera_name)
 
 
 def probe_source(source):
@@ -153,6 +179,10 @@ def valid_rtmp_url(source):
 class SetupHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         route = urlsplit(self.path).path
+        if route == "/activation/status":
+            return self._activation(route)
+        if route in {"/monitor", "/monitor/frame"}:
+            return self._live_monitor(route, urlsplit(self.path).query)
         if route == "/telegram/hub-status":
             if not os.environ.get("VIGILAI_HUB_URL"):
                 return self._json({"error": "Serviço central não configurado."}, 404)
@@ -348,7 +378,7 @@ class SetupHandler(BaseHTTPRequestHandler):
 <div class='detection-grid'>{detection_options}</div><input id='detectionClasses' name='detection_classes' type='hidden'>
 <h3>Áreas monitoradas</h3><p class='hint'>Desenhe os locais em que uma detecção deve gerar evento. Cada área salva seu nome, seus limites e o tipo escolhido.</p><div class='info-callout' style='padding:11px 12px;border:1px solid #c9d7fb;border-radius:9px;background:#f2f6ff;color:#344054;font-size:13px;line-height:1.45'><strong>Tipos de área:</strong> <b>Interesse</b> para uma região geral; <b>Produtos</b> para prateleiras ou expositores; <b>Totem</b> para o ponto de autoatendimento; <b>Entrada</b> e <b>Saída</b> para acessos. No Alpha, o tipo identifica a área na prévia e no evento; todas as áreas monitoram as classes selecionadas.</div>
 <label>Nome da área</label><input id='zoneName' name='zone_name' value='Área monitorada' placeholder='Ex.: Área de produtos'>
-<label>Tipo da área</label><select id='zoneType' name='zone_type'><option value='interest'>Área de interesse</option><option value='products'>Produtos</option><option value='checkout'>Totem</option><option value='entrance'>Entrada</option><option value='exit'>Saída</option></select>
+<label>Tipo da área</label><select id='zoneType' name='zone_type'><option value='interest'>Área de interesse</option><option value='products'>Produtos</option><option value='checkout'>Totem</option><option value='door'>Porta</option><option value='entrance'>Entrada (área)</option><option value='exit'>Saída (área)</option></select>
 <div id='zoneList' class='zone-list' aria-label='Áreas configuradas' style='display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 4px'></div><p class='hint' style='margin:0'>Selecione uma área acima para editar seus dados ou excluí-la.</p><div class='zone-actions' style='display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:6px'><button id='addZoneButton' class='secondary' style='margin:0' type='button' onclick='addZone()'>Adicionar outra área</button><button id='removeZoneButton' class='danger-outline' style='margin:0;background:#fff;color:#b42318;border:1px solid #f5b8b3' type='button' onclick='removeSelectedZone()'>Excluir área selecionada</button></div>
 <input id='zonesJson' name='zones_json' type='hidden'>
 </section>
@@ -396,13 +426,13 @@ function escapeHtml(value){{ return String(value).replace(/[&<>"']/g,character=>
 function currentZoneIndex(){{ const byId=configuredZones.findIndex(zone=>String(zone.id)===selectedZoneId); if(byId>=0)return byId; return Math.min(Math.max(selectedZoneIndex,0),Math.max(configuredZones.length-1,0)); }}
 function renderZoneList(){{ const list=document.getElementById('zoneList'); list.style.cssText='display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 4px'; list.innerHTML=configuredZones.map((zone,index)=>{{ const selected=String(zone.id)===selectedZoneId; const style=selected?'margin:0;background:#4169e1;color:#fff;border:1px solid #4169e1':'margin:0;background:#fff;color:#3154bd;border:1px solid #c9d7fb'; const label=zone.name||'Nova área'; return '<button type="button" class="zone-chip '+(selected?'selected':'')+'" style="'+style+'" onclick="selectZone('+index+')">Área '+(index+1)+': '+escapeHtml(label)+'</button>'; }}).join(''); const removeButton=document.getElementById('removeZoneButton'); if(removeButton){{ const canRemove=configuredZones.length>1; removeButton.disabled=!canRemove; removeButton.title=canRemove?'Excluir a área selecionada':'Mantenha pelo menos uma área monitorada'; }} }}
 function selectZone(index,syncCurrent=true){{ if(syncCurrent)syncZones(); if(!configuredZones.length)return; const safeIndex=Math.min(Math.max(Number(index)||0,0),configuredZones.length-1); selectedZoneIndex=safeIndex; const zone=configuredZones[safeIndex]; selectedZoneId=String(zone.id); document.getElementById('zoneName').value=zone.name; document.getElementById('zoneType').value=zone.type; ['x1','y1','x2','y2'].forEach((key,i)=>document.querySelector('[name='+key+']').value=zone.coordinates[i]); renderZoneList(); drawZone(); }}
-function setZones(zones){{ configuredZones=(zones&&zones.length?zones:[{{id:'main',name:'Área monitorada',type:'interest',coordinates:[0,0,1,1]}}]).map((zone,index)=>({{id:zone.id||('zone_'+index),name:zone.name||'Área monitorada',type:zone.type||'interest',coordinates:zone.coordinates||[0,0,1,1]}})); selectedZoneIndex=0; selectedZoneId=String(configuredZones[0].id); selectZone(0,false); }}
+function setZones(zones){{ configuredZones=(zones&&zones.length?zones:[{{id:'main',name:'Área monitorada',type:'interest',coordinates:[0,0,1,1]}}]).map((zone,index)=>({{id:zone.id||('zone_'+index),name:zone.name||'Área monitorada',type:zone.type||'interest',coordinates:zone.coordinates||[0,0,1,1],directions:zone.directions}})); selectedZoneIndex=0; selectedZoneId=String(configuredZones[0].id); selectZone(0,false); }}
 function syncZones(){{ if(!configuredZones.length)return; const index=currentZoneIndex(); selectedZoneIndex=index; const current=configuredZones[index]; selectedZoneId=String(current.id); current.name=document.getElementById('zoneName').value.trim(); current.type=document.getElementById('zoneType').value||'interest'; current.coordinates=['x1','y1','x2','y2'].map(key=>Number(document.querySelector('[name='+key+']').value)||0); configuredZones[index]=current; document.getElementById('zonesJson').value=JSON.stringify(configuredZones); renderZoneList(); }}
 function addZone(){{ syncZones(); configuredZones.push({{id:'zone_'+Date.now(),name:'',type:'interest',coordinates:[0,0,1,1]}}); const index=configuredZones.length-1; selectedZoneIndex=index; selectedZoneId=String(configuredZones[index].id); selectZone(index,false); }}
 function removeSelectedZone(){{ syncZones(); if(configuredZones.length<=1){{ status.className='status error'; status.style.display='block'; status.textContent='Mantenha pelo menos uma área monitorada.'; return; }} const index=currentZoneIndex(); const removed=configuredZones[index]; configuredZones.splice(index,1); const nextIndex=Math.min(index,configuredZones.length-1); selectedZoneIndex=nextIndex; selectedZoneId=String(configuredZones[nextIndex].id); status.className='status success'; status.style.display='block'; status.textContent='Área "'+removed.name+'" excluída.'; selectZone(nextIndex,false); }}
 function setEditMode(editing){{ document.getElementById('formTitle').textContent=editing?'Editar câmera':'Cadastrar câmera'; document.getElementById('deleteCurrent').style.display=editing?'inline-block':'none'; document.getElementById('recordingSettings').style.display=editing?'none':'block'; }}
 function openCamera(index){{ const camera=registeredCameras[index]; if(!camera)return; document.getElementById('sectionSelect').value='register'; switchSection(); document.getElementById('cameraId').value=camera.id||''; document.getElementById('deleteCurrent').style.display='inline-block'; document.querySelector('[name=camera_name]').value=camera.name||''; const savedSource=String(camera.source??''); const lowerSource=savedSource.toLowerCase(); sourceType.value=(lowerSource.startsWith('rtmp://')||lowerSource.startsWith('rtmps://'))?'rtmp':'ip'; updateSourceMode(); source.value=savedSource; if(sourceType.value==='rtmp') document.getElementById('rtmpUrl').value=savedSource; else {{ try {{ const url=new URL(savedSource); document.getElementById('protocol').value=url.protocol.replace(':',''); document.getElementById('rtspUser').value=decodeURIComponent(url.username||''); document.getElementById('rtspPassword').value=decodeURIComponent(url.password||''); document.getElementById('rtspHost').value=url.hostname||''; document.getElementById('rtspPort').value=url.port||'554'; document.getElementById('rtspPath').value=(url.pathname||'')+(url.search||''); }} catch(error) {{ }} }} ['x1','y1','x2','y2'].forEach((key,i)=>document.querySelector('[name='+key+']').value=(camera.zone||[0,0,1,1])[i]); setDetectionClasses((camera.detection||{}).classes&&camera.detection.classes.length?camera.detection.classes:defaultDetectionClasses); setZones(camera.zones||[{id:'main',name:camera.zone_name||'Área monitorada',type:camera.zone_type||'interest',coordinates:camera.zone||[0,0,1,1]}]); status.className='status success'; status.style.display='block'; status.textContent='Câmera carregada para edição.'; setTimeout(loadPreview,0); }}
-function openCurrentCamera(){{ const name=document.querySelector('[name=camera_name]').value.trim(); if(!name)return; const data=new URLSearchParams({{camera:name}}); fetch('/monitor/open',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:data.toString()}}); }}
+function openCurrentCamera(){{ const id=document.getElementById('cameraId').value; if(id)window.open('/monitor?camera_id='+encodeURIComponent(id),'_blank','noopener'); }}
 function deleteCurrentCamera(){{ const cameraId=document.getElementById('cameraId').value, name=document.querySelector('[name=camera_name]').value; if(!cameraId||!confirm('Excluir a câmera '+name+'?')) return; const data=new URLSearchParams({action:'delete',camera_id:cameraId}); fetch('/',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:data}}).then(response=>{{ if(response.ok) location.reload(); else alert('Não foi possível excluir a câmera.'); }}).catch(()=>alert('Não foi possível excluir a câmera.')); }}
  function simplifyMenu(){{ const menu=document.getElementById('sectionSelect'); const overviewOption=menu.querySelector("option[value='overview']"); if(overviewOption) overviewOption.remove(); const overview=document.getElementById('overviewSection'); if(overview) overview.remove(); menu.querySelector("option[value='register']").textContent='Adicionar câmera'; menu.querySelector("option[value='registered']").textContent='Câmeras cadastradas'; document.querySelector('h1').textContent='Configuração do VIGIL.AI'; document.querySelector('.intro').textContent='Cadastre câmeras, defina zonas e ajuste as fontes do sistema.'; }}
 function switchSection(){{ const section=document.getElementById('sectionSelect').value, form=document.getElementById('cameraForm'), list=document.getElementById('registeredList'), preview=document.getElementById('previewSection'); form.style.display=section==='register'?'grid':'none'; list.style.display=section==='registered'?'block':'none'; preview.style.display=section==='register'?'block':'none'; if(section==='register' && !document.getElementById('cameraId').value) setEditMode(false); }}
@@ -420,7 +450,7 @@ function testConnection(){{
   fetch('/test?type='+encodeURIComponent(type)+'&source='+encodeURIComponent(source.value)+'&name='+encodeURIComponent(document.querySelector('[name=camera_name]').value)).then(async response=>{{ const message=await response.text(); status.className='status '+(response.ok?'success':'error'); status.textContent=message; if(response.ok) loadPreview(); }}).catch(error=>{{ status.className='status error'; status.textContent='Não foi possível testar a fonte: '+(error.message||'falha de comunicação com o painel. Consulte o log do configurador.'); }});
 }}
 function loadPreview(){ if(!source.value){{ return; }} const overlay=document.getElementById('previewOverlay'); retryButton.style.display='none'; if(overlay) overlay.style.display='none'; img.style.display='none'; canvas.style.display='none'; img.onload=()=>{{ if(overlay) overlay.style.display='none'; img.style.display='block'; canvas.style.display='block'; retryButton.style.display='none'; canvas.width=img.clientWidth; canvas.height=img.clientHeight; drawZone(); }}; img.onerror=()=>{{ img.style.display='none'; canvas.style.display='none'; if(overlay){{ overlay.textContent='OFFLINE'; overlay.style.display='flex'; }} retryButton.style.display='inline-block'; clearTimeout(window.previewRetryTimer); window.previewRetryTimer=setTimeout(loadPreview,5000); }}; img.src='/stream?source='+encodeURIComponent(source.value)+'&t='+Date.now(); clearInterval(window.previewPollTimer); window.previewPollTimer=setInterval(()=>{{ if(source.value && previewSection.style.display!=='none') img.src='/stream?source='+encodeURIComponent(source.value)+'&t='+Date.now(); }},1500); }
-function drawZone(){ ctx.clearRect(0,0,canvas.width,canvas.height); const colors={{products:'#f79009',checkout:'#12b76a',entrance:'#2e90fa',exit:'#f04438',interest:'#ff7a00'}}; configuredZones.forEach((zone,index)=>{{ const [x1,y1,x2,y2]=zone.coordinates.map((value,i)=>value*(i%2?canvas.height:canvas.width)); ctx.strokeStyle=colors[zone.type]||'#ff7a00'; ctx.lineWidth=index===selectedZoneIndex?4:2; ctx.strokeRect(x1,y1,x2-x1,y2-y1); ctx.font='bold 13px sans-serif'; ctx.fillStyle=ctx.strokeStyle; ctx.fillText(zone.name,x1+5,Math.max(15,y1-6)); }}); }
+function drawZone(){ ctx.clearRect(0,0,canvas.width,canvas.height); const colors={{products:'#f79009',checkout:'#12b76a',entrance:'#2e90fa',exit:'#f04438',interest:'#ff7a00'}}; configuredZones.forEach((zone,index)=>{{ if(zone.type==='door')return; const [x1,y1,x2,y2]=zone.coordinates.map((value,i)=>value*(i%2?canvas.height:canvas.width)); ctx.strokeStyle=colors[zone.type]||'#ff7a00'; ctx.lineWidth=index===selectedZoneIndex?4:2; ctx.strokeRect(x1,y1,x2-x1,y2-y1); ctx.font='bold 13px sans-serif'; ctx.fillStyle=ctx.strokeStyle; ctx.fillText(zone.name,x1+5,Math.max(15,y1-6)); }}); }
 let start=null; canvas.addEventListener('mousedown',e=>{const r=canvas.getBoundingClientRect();start=[e.clientX-r.left,e.clientY-r.top];}); canvas.addEventListener('mouseup',e=>{if(!start)return;const r=canvas.getBoundingClientRect(),end=[e.clientX-r.left,e.clientY-r.top],x1=Math.min(start[0],end[0])/canvas.width,y1=Math.min(start[1],end[1])/canvas.height,x2=Math.max(start[0],end[0])/canvas.width,y2=Math.max(start[1],end[1])/canvas.height; [['x1',x1],['y1',y1],['x2',x2],['y2',y2]].forEach(([n,v])=>document.querySelector('[name='+n+']').value=v.toFixed(4));start=null;syncZones();drawZone();});
 function refreshSelectedZone(){ syncZones(); drawZone(); }
 document.getElementById('zoneName').addEventListener('input',refreshSelectedZone);
@@ -612,7 +642,8 @@ setMonitoringView(false);
 <button type='button' class='secondary' onclick='telegramSavePolicy()'>Salvar preferências</button></div>"""
         telegram_panel = telegram_panel.replace("<p id='telegramMessage'", policy_controls + "<p id='telegramMessage'")
         page = page.replace("<option value='registered'>Câmeras cadastradas</option>",
-                            "<option value='registered'>Câmeras cadastradas</option><option value='telegram'>Telegram</option>", 1)
+                            "<option value='registered'>Câmeras cadastradas</option><option value='telegram'>Telegram</option>"
+                            "<option value='activation'>Ativação da loja</option>", 1)
         telegram_script = (APP_ROOT / "ui" / "telegram_setup.js") if not getattr(sys, "frozen", False) else (Path(sys._MEIPASS) / "ui" / "telegram_setup.js")
         page = page.replace("</main>", telegram_panel + "<script>" + telegram_script.read_text(encoding="utf-8") + "</script></main>")
         page = page.replace(
@@ -621,6 +652,137 @@ setMonitoringView(false);
             "<script>" + CONFIGURATOR_UI_SCRIPT.read_text(encoding="utf-8") + "</script></main>",
         )
         self._respond(page)
+
+    def _activation(self, route):
+        try:
+            submitted = {}
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 2 <= length <= 1024 or self.headers.get_content_type() != "application/json":
+                    return self._json({"error": "Solicitação de ativação inválida."}, 400)
+                submitted = json.loads(self.rfile.read(length))
+                if not isinstance(submitted, dict):
+                    return self._json({"error": "Solicitação de ativação inválida."}, 400)
+            store = StoreActivation(ROOT)
+            config = load_config()
+            send = route == "/activation/test"
+            try:
+                destination, test = activation_telegram(config, send=send)
+            except (ValueError, DeliveryError) as error:
+                if route in {"/activation/status", "/activation/checks"}:
+                    destination, test = "", "unavailable"
+                else:
+                    return self._json({"error": str(error)}, 503)
+            with ACTIVATION_LOCK:
+                config = load_config()
+                if not os.environ.get("VIGILAI_HUB_URL") and destination != direct_destination(config)[0]:
+                    return self._json({"error": "O vínculo do Telegram mudou. Atualize o checklist."}, 409)
+                if route in {"/activation/checks", "/activation/enable"}:
+                    return self._json(store.save(config, destination, test, submitted,
+                                                 activate=route == "/activation/enable"))
+                return self._json(store.status(config, destination, test))
+        except ValueError as error:
+            return self._json({"error": str(error)}, 400)
+        except Exception:
+            LOGGER.exception("Falha no checklist de ativação da loja")
+            return self._json({"error": "Não foi possível concluir a ação de ativação."}, 500)
+
+    def _live_monitor(self, route, query_string):
+        query = parse_qs(query_string)
+        camera_id = query.get("camera_id", [""])[0]
+        cameras = load_config().get("capture", {}).get("cameras", []) or []
+        camera = next((item for item in cameras if camera_id and str(item.get("id")) == camera_id), None)
+        if camera is None:
+            return self._respond("Câmera não cadastrada.", 404, "text/plain; charset=utf-8")
+        if route == "/monitor":
+            return self._show_live_monitor(camera["name"])
+
+        name = camera["name"]
+        status = runtime_status()
+        camera_state = (status.get("capture_states") or {}).get(name, {})
+        if name not in status.get("cameras", []) or camera_state.get("state") != "connected":
+            return self._respond("Câmera sem imagem ao vivo.", 503, "text/plain; charset=utf-8")
+        markings = query.get("markings", ["1"])[0] != "0"
+        path = live_frame_path(RUNTIME_PREVIEW_DIR, name, markings=markings)
+        try:
+            if time.time() - path.stat().st_mtime > 2:
+                raise FileNotFoundError(path)
+            frame = path.read_bytes()
+        except OSError:
+            return self._respond("Aguardando imagem da câmera.", 503, "text/plain; charset=utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(frame)))
+        self.end_headers()
+        try:
+            self.wfile.write(frame)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def _show_live_monitor(self, camera_name):
+        name = escape(camera_name)
+        self._respond(f"""<!doctype html>
+<html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/favicon.svg"><title>{name} · VIGIL.AI</title>
+<style>
+body{{background:#101828;color:#f2f4f7;font:16px system-ui;margin:0}}
+main{{max-width:1200px;margin:auto;padding:24px}}
+header{{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}}
+h1{{font-size:20px;margin:0}}label{{display:flex;align-items:center;gap:8px;cursor:pointer}}
+figure{{margin:0;background:#050a12;display:grid;place-items:center;min-height:180px;border-radius:12px;overflow:hidden}}
+figure>*{{grid-area:1/1}}img{{max-width:100%;height:auto}}p{{padding:12px;text-align:center}}
+</style>
+<main>
+  <header><h1>{name} · Ao vivo</h1><label><input type="checkbox" id="markings" checked> Mostrar marcações</label></header>
+  <figure><img id="live-frame" alt="Imagem ao vivo de {escape(camera_name, quote=True)}" hidden><p id="live-status" role="status">Aguardando imagem da câmera.</p></figure>
+</main>
+<script>
+const markings = document.getElementById('markings');
+const frame = document.getElementById('live-frame');
+const status = document.getElementById('live-status');
+const query = new URLSearchParams(location.search);
+let timer, request, currentImage;
+
+async function refresh() {{
+  const controller = new AbortController();
+  request = controller;
+  query.set('markings', markings.checked ? '1' : '0');
+  try {{
+    const response = await fetch('/monitor/frame?' + query, {{signal: controller.signal}});
+    if (!response.ok) throw new Error('Imagem indisponível');
+    const blob = await response.blob();
+    if (controller.signal.aborted) return;
+    const nextImage = URL.createObjectURL(blob);
+    frame.src = nextImage;
+    if (currentImage) URL.revokeObjectURL(currentImage);
+    currentImage = nextImage;
+    frame.hidden = false;
+    status.hidden = true;
+  }} catch (error) {{
+    if (controller.signal.aborted) return;
+    frame.hidden = true;
+    status.textContent = 'Câmera sem imagem ao vivo. Tentando novamente…';
+    status.hidden = false;
+  }} finally {{
+    if (!controller.signal.aborted) timer = setTimeout(refresh, frame.hidden ? 1000 : 200);
+  }}
+}}
+
+markings.addEventListener('change', () => {{
+  clearTimeout(timer);
+  request?.abort();
+  frame.hidden = true;
+  refresh();
+}});
+window.addEventListener('pagehide', () => {{
+  clearTimeout(timer);
+  request?.abort();
+  if (currentImage) URL.revokeObjectURL(currentImage);
+}});
+window.addEventListener('pageshow', event => {{ if (event.persisted) refresh(); }});
+refresh();
+</script></html>""")
 
     def _stream(self, query_string):
         query = parse_qs(query_string)
@@ -707,6 +869,12 @@ setMonitoringView(false);
 
     def do_POST(self):
         route = urlsplit(self.path).path
+        if route in {"/activation/test", "/activation/checks", "/activation/enable"}:
+            origin = self.headers.get("Origin", "")
+            if origin and (urlsplit(origin).scheme != "http" or
+                           urlsplit(origin).netloc != self.headers.get("Host", "")):
+                return self._json({"error": "Origem da solicitação não autorizada."}, 403)
+            return self._activation(route)
         if route.startswith("/telegram/"):
             origin = self.headers.get("Origin", "")
             if origin and (urlsplit(origin).scheme != "http" or
@@ -787,6 +955,7 @@ setMonitoringView(false);
                                      "chat_title": group["title"],
                                      "reviewer_id": str(group["reviewer_id"]),
                                      "reviewer_name": group.get("reviewer_name", ""),
+                                     "linked_at": secrets.token_hex(12),
                                      "token_env": TOKEN_ENV})
                     save_config(config)
                     return self._json({"status": "linked", "title": group["title"]})
@@ -1009,12 +1178,21 @@ setMonitoringView(false);
             normalized_coordinates = [max(0.0, min(1.0, parse_number(value, 0))) for value in coordinates]
             normalized_coordinates[0], normalized_coordinates[2] = sorted((normalized_coordinates[0], normalized_coordinates[2]))
             normalized_coordinates[1], normalized_coordinates[3] = sorted((normalized_coordinates[1], normalized_coordinates[3]))
-            normalized_zones.append({
+            zone_type = str(configured_zone.get("type") or "interest").strip()
+            zone_data = {
                 "id": str(configured_zone.get("id") or f"zone_{index}"),
                 "name": str(configured_zone.get("name") or "Área monitorada").strip(),
-                "type": str(configured_zone.get("type") or "interest").strip(),
+                "type": zone_type,
                 "coordinates": normalized_coordinates,
-            })
+            }
+            if zone_type == "door":
+                try:
+                    directions = normalize_door(configured_zone.get("directions"))
+                except ValueError as error:
+                    return self._respond(str(error), 400, "text/plain; charset=utf-8")
+                zone_data["directions"] = directions
+                zone_data["coordinates"] = (directions.get("entrance") or directions["exit"])["coordinates"]
+            normalized_zones.append(zone_data)
         if not normalized_zones:
             normalized_zones = [{"id": "main", "name": "Área monitorada", "type": "interest", "coordinates": zone}]
         zone = normalized_zones[0]["coordinates"]

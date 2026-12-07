@@ -8,10 +8,11 @@ A build executa, nesta ordem:
 
 1. testes automatizados (omitidos com `--skip-tests`);
 2. download ou verificação por SHA256 do MediaMTX e do WinSW, guardados em `state/`;
-3. painel com PyInstaller;
-4. núcleo com PyInstaller;
-5. instalador com o Inno Setup;
-6. hash SHA256 do instalador.
+3. conversão do modelo de detecção para OpenVINO (`scripts/exportar_openvino.py`), incluída em `core\models\` do instalador;
+4. painel com PyInstaller;
+5. núcleo com PyInstaller;
+6. instalador com o Inno Setup;
+7. hash SHA256 do instalador.
 
 No terminal aparecem a etapa atual, uma barra de progresso do PyInstaller e o tempo de cada etapa. `--verbose` mostra ao vivo a saída completa de cada ferramenta. A saída completa sempre fica em `dist/VigilAI-<versão>-build.log`. Em caso de falha, o terminal mostra as últimas linhas da ferramenta que falhou e a build termina com código diferente de zero.
 
@@ -101,7 +102,7 @@ VIGILAI_HUB_INSTALLATION_ID=...
 VIGILAI_HUB_INSTALLATION_KEY=...
 ```
 
-Somente nomes `VIGILAI_*` são aceitos, e variáveis do sistema têm prioridade. Depois de alterar, reinicie os serviços (`Restart-Service VigilAIConfig, VigilAICore` em um PowerShell de administrador).
+O mesmo arquivo aceita `VIGILAI_DETECTOR_BACKEND=pytorch`, que troca o motor do detector, padrão OpenVINO; o motivo e o motor em uso aparecem no `core-*.log`. Somente nomes `VIGILAI_*` são aceitos, e variáveis do sistema têm prioridade. Depois de alterar, reinicie os serviços (`Restart-Service VigilAIConfig, VigilAICore` em um PowerShell de administrador).
 
 ## Linha de comando
 
@@ -120,7 +121,7 @@ Pela interface, a desinstalação fica em **Painel de Controle → Programas e R
 
 ## Limitações conhecidas
 
-- A janela de visualização local (`cv2.imshow`), aberta pelo painel, não aparece quando o núcleo roda como serviço, porque serviços não têm área de trabalho. As prévias do painel continuam disponíveis.
+- O botão **Abrir monitoramento** exibe os quadros ao vivo em uma aba do navegador. Isso permite consultar a câmera localmente mesmo com o núcleo rodando como serviço do Windows.
 - O instalador e o WinSW não são assinados digitalmente. O Windows mostra "editor desconhecido" ao instalar.
 - O pacote portátil (ZIP com launcher) das versões até a Alpha 0.3.3 foi descontinuado, e o instalador não importa uma instalação feita com ele. Para migrar, feche o VIGIL.AI antigo, instale a nova versão, pare os serviços (`Stop-Service VigilAICore, VigilAIConfig`), copie `core\config\config.yaml` e `core\events\` da pasta antiga para a pasta de dados, inicie os serviços e apague a pasta antiga.
 - A saída bruta dos processos em `logs\services` não passa pelo filtro de credenciais dos logs do programa e pode conter endereços de câmera em mensagens nativas do OpenCV/FFmpeg. Revise esses arquivos antes de compartilhá-los.
