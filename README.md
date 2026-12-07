@@ -1,4 +1,4 @@
-# VIGIL.AI — desenvolvimento após Alpha 0.3.3
+# VIGIL.AI — Alpha 0.4.0
 
 VIGIL.AI é um protótipo de vigilância inteligente para executar localmente, receber vídeo de câmeras, detectar pessoas e objetos configurados em áreas nomeadas e salvar clipes de eventos com metadados de análise. O primeiro piloto tem como público o minimercado autônomo, sem atendente: o responsável acompanha possíveis perdas enquanto o cliente se atende no totem. Esta documentação descreve o estado da versão Alpha para desenvolvedores e para quem precisa preparar uma instalação de teste.
 

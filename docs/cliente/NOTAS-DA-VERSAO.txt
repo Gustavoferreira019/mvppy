@@ -1,41 +1,59 @@
 VIGIL.AI — NOTAS DA VERSÃO
-Versão Alpha 0.3.3
+Versão Alpha 0.4.0
 
-O QUE MUDOU DESDE A 0.3.2
+O QUE MUDOU DESDE A 0.3.3
 
-GRAVAÇÃO E QUALIDADE
+INSTALAÇÃO
 
-- O gravador passou a respeitar o tempo em que cada quadro foi recebido. A correção evita que um clipe de 30 segundos seja reproduzido em metade desse tempo quando a captura oscila.
-- A gravação preserva a resolução recebida da câmera e usa até 30 quadros por segundo quando a fonte realmente os fornece. Quadros ausentes não são inventados; interrupções da câmera ou da rede ainda podem aparecer no vídeo.
-- O buffer temporário, os incidentes por área e as evidências de casos agora são codificados em MP4/H.264. Em uma amostra local de 30 segundos, o arquivo caiu de 6,36 para 5,25 MiB (17,5%). O resultado depende da câmera e da cena.
-- Incidentes comuns guardam um vídeo original e metadados, sem gerar uma segunda cópia com marcações. A visualização ao vivo continua exibindo as marcações; vídeos históricos ficam sem elas.
-- O buffer temporário mantém até 15 minutos por câmera, em trechos de até 10 segundos. Casos para revisão preservam os trechos necessários à remontagem e o clipe final.
+- O VIGIL.AI passa a ser entregue como instalador do Windows, no lugar do ZIP portátil. O programa fica em C:\Program Files\VIGIL.AI, e a configuração, as gravações e os logs ficam numa pasta de dados escolhida na instalação, por padrão C:\ProgramData\VIGIL.AI.
+- O monitoramento e o painel rodam como serviços do Windows. Eles iniciam quando o computador liga, mesmo sem login, e o Windows os reinicia se pararem. Fechar o navegador não interrompe o monitoramento.
+- O painel, o manual e as notas da versão ficam no menu Iniciar. A desinstalação pelo Painel de Controle pergunta se a configuração e as gravações devem ser mantidas.
+- A pasta de dados fica acessível só para administradores do computador, porque guarda gravações e dados de acesso às câmeras.
+- Na versão instalada, a janela de vídeo local não é exibida, porque o monitoramento roda como serviço. Use as prévias do painel.
 
-REVISÃO DE OCORRÊNCIAS
+NÍVEIS DAS OCORRÊNCIAS
 
-- A tela Revisar ocorrências permite baixar o clipe e exportar o caso completo em ZIP, com vídeo, trechos originais, metadados, resumo e hashes para conferir alterações após a exportação.
-- É possível classificar um caso como Possível furto, Furto confirmado pelo revisor, Alarme falso ou Inconclusivo. Essa classificação humana não treina o modelo automaticamente.
-- O botão Preservar caso suspende a limpeza automática daquele caso. A lixeira permite excluir manualmente um caso local, inclusive se estiver preservado, após confirmação.
-- A tela mostra o espaço livre em disco e avisa quando restar menos de 15%.
+- A área Caixa passa a se chamar Totem. Cadastros anteriores continuam válidos.
+- Cada ocorrência recebe um nível. Revisar indica que não houve passagem observada no Totem ou que houve possível ocultação, e gera alerta no Telegram. Atenção indica tempo curto no Totem ou dúvida sobre quem estava com o item, e fica no painel sem aviso, por padrão.
+- Quando não está claro quem estava com o item, a ocorrência fica em Atenção, mesmo sem passagem pelo Totem. O caso mais comum é um grupo em que uma pessoa paga por todos.
+- Na aba Telegram, o técnico pode ativar o envio também de Atenção e definir um horário silencioso, em que novos casos ficam só no painel. Avisos de câmera sem imagem continuam sendo enviados.
 
-RETENÇÃO E ESPAÇO
+REVISÃO E TELEGRAM
 
-- Casos não revisados, possíveis furtos e inconclusivos são removidos após 30 dias do evento. Alarmes falsos são removidos 7 dias após a revisão; furtos confirmados pelo revisor, 90 dias após a revisão. Casos preservados ficam fora dessa limpeza.
-- Incidentes comuns por área são removidos após 30 dias. Os prazos podem ser ajustados pelo técnico na configuração.
-- A limpeza automática ocorre enquanto o núcleo do VIGIL.AI está em execução. A exclusão local não apaga gravações do DVR/NVR nem mensagens já enviadas ao Telegram.
+- As classificações passam a ser Não pago, Pago, Alarme falso e Inconclusivo. Correções feitas no painel mantêm o histórico.
+- A pessoa vinculada no Telegram pode concluir o caso pelos botões Não pago, Pago ou Alarme falso na própria mensagem. Outros membros do grupo não conseguem concluir.
+- Quando disponível, o grupo recebe também uma imagem do momento da retirada.
+- São enviados até 10 casos por hora com alerta imediato. Acima disso, o bot envia um resumo, e a pessoa responsável pode pedir as evidências respondendo com /clipes.
+- O painel destaca os casos pendentes há 48 horas ou mais.
+- O nome da loja fica bloqueado após salvo, para evitar alteração acidental.
+- Novo modo de bot compartilhado VIGIL.AI: o vínculo do grupo é feito por um link exclusivo, sem configurar token na loja. Esse modo depende do serviço central do VIGIL.AI estar disponível.
+
+RETENÇÃO
+
+- Ocorrências são removidas 30 dias após o evento. Alarmes falsos são removidos 7 dias após a revisão, sem passar de 30 dias após o evento. Preservar caso estende o prazo para até 90 dias após o evento.
+- O painel informa a data de remoção e bloqueia a exportação de casos vencidos.
+- Incidentes comuns por área passam a ser removidos 7 dias após a gravação.
+- Casos gravados por versões anteriores mantêm a política antiga até o técnico confirmar a migração.
+
+DIAGNÓSTICO
+
+- Os logs passam a ser guardados por 35 dias, para cobrir todo o período do piloto.
+- O VIGIL.AI registra em logs\metricas o uso do computador, o desempenho de cada câmera, os períodos sem imagem e o tempo entre a saída do cliente e a chegada do alerta. Esses dados não contêm endereços nem senhas e servem para avaliar o piloto.
+- Períodos sem imagem de uma câmera passam a ser registrados mesmo sem o Telegram configurado.
 
 O QUE PERMANECE E LIMITES DO PILOTO
 
-- O clipe padrão da ocorrência tem 30 segundos: 15 antes e 15 depois da saída observada. Uma retirada de produto ocorrida minutos antes pode não aparecer nesse clipe. A duração pode ser ajustada no configurador.
-- A reprodução ao vivo mostra as caixas e áreas; os MP4 salvos não contêm essas marcações. O ZIP completo inclui os trechos usados pelo sistema, sem prometer a gravação integral da visita.
-- O Telegram continua opcional: pode receber um pré-alerta e o clipe final quando ele couber no limite interno de 8 MB. Caso contrário, o responsável é orientado a consultar o painel.
-- A identificação de pessoas, objetos e possíveis ocorrências ainda exige revisão humana. O VIGIL.AI não confirma automaticamente um furto ou pagamento.
-- Desempenho, qualidade visual e espaço ocupado por várias câmeras simultâneas devem ser medidos no ambiente real do piloto.
+- O sistema ainda não recebe as vendas do totem. Passar pelo Totem ou permanecer nele não comprova pagamento.
+- O modelo reconhece apenas alguns objetos genéricos, como garrafa, copo e celular. Latas, salgadinhos e a maioria dos produtos podem não ser detectados, e nesse caso nenhuma ocorrência é aberta.
+- A identificação de pessoas, objetos e possíveis ocorrências exige revisão humana. O VIGIL.AI não confirma furto nem pagamento.
+- Não há atualização remota. Para atualizar, execute o instalador da nova versão no mesmo computador.
+- O instalador ainda não é assinado digitalmente, e o Windows pode mostrar "editor desconhecido" ao instalar.
 
 ANTES DE ATUALIZAR
 
-Faça uma cópia da pasta da instalação atual, incluindo core\config e os eventos que deseja guardar. Extraia a nova versão em outra pasta. Ao abrir, confira as câmeras, fontes, detecções e áreas salvas antes de iniciar o monitoramento.
+- Computadores com a Alpha 0.3.3 ou anterior, distribuídas em ZIP, não são atualizados automaticamente. Peça ao técnico para migrar a configuração e as gravações para a nova pasta de dados antes de apagar a pasta antiga.
+- A partir desta versão, basta executar o instalador da versão nova. Câmeras, áreas, gravações e o vínculo do Telegram são preservados.
 
 SUPORTE PARA TESTE
 
-Ao relatar um problema, informe a versão, o tipo e o modelo da câmera, a mensagem exibida e o horário aproximado. Se necessário, envie os arquivos recentes core\logs\core-*.log, core\logs\configurator-*.log e core\logs\*-stdio-*.log da pasta extraída, conferindo antes se não há dados de acesso.
+Ao relatar um problema, informe a versão, o tipo e o modelo da câmera, a mensagem exibida e o horário aproximado. Se necessário, envie os arquivos recentes logs\core-*.log e logs\configurator-*.log da pasta de dados, conferindo antes se não há dados de acesso. A pasta logs\metricas pode ser enviada como está.
