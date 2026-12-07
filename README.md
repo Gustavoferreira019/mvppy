@@ -1,4 +1,4 @@
-# VIGIL.AI — Alpha 0.4.0
+# VIGIL.AI — Alpha 0.4.1
 
 VIGIL.AI é um protótipo de vigilância inteligente para executar localmente, receber vídeo de câmeras, detectar pessoas e objetos configurados em áreas nomeadas e salvar clipes de eventos com metadados de análise. O primeiro piloto tem como público o minimercado autônomo, sem atendente: o responsável acompanha possíveis perdas enquanto o cliente se atende no totem. Esta documentação descreve o estado da versão Alpha para desenvolvedores e para quem precisa preparar uma instalação de teste.
 
@@ -268,17 +268,36 @@ O núcleo mede o que o piloto precisa avaliar e grava em `logs\metricas\metricas
 | `camera_outage` | Fim de cada período sem imagem, mesmo curto e sem alerta | `camera_id`, `since`, `until`, `seconds` |
 | `delivery` | Alerta ou clipe entregue ao Telegram | `case_id`, `message` (`alert` ou `evidence`), `seconds` desde a saída do cliente, `attempts` |
 
-O mesmo resumo de desempenho aparece no `core-*.log`, e a entrega registra "Caso … entregue N s após a saída". O valor ao vivo, medido nos últimos 5 segundos, fica em `performance` no `runtime_status.json`. Um intervalo sem linhas `performance` indica que o núcleo esteve parado; se faltar `core_stopped` antes do `core_started` seguinte, o encerramento foi abrupto (falha ou desligamento). O tempo de `evidence` inclui a espera pelo vídeo posterior à saída e, para clipes retidos pela cota, a espera até a liberação.
+O mesmo resumo de desempenho aparece no `core-*.log`, e a entrega registra "Caso … entregue N s após a saída". O valor ao vivo, medido nos últimos 5 segundos, fica em `performance` no `runtime_status.json`. Um intervalo sem linhas `performance` indica que o núcleo esteve parado; se faltar `core_stopped` antes do `core_started` seguinte, o encerramento foi abrupto (falha ou desligamento). O tempo de `evidence` inclui a espera pelo vídeo posterior à saída e, para clipes retidos pela cota, a espera até a liberação. Para comparar esses números com as metas do piloto, use `scripts/relatorio_piloto.py`, descrito em [docs/desenvolvimento/PILOTO.md](docs/desenvolvimento/PILOTO.md#relatório-do-piloto).
 
 ## Verificações antes de um commit
 
 ```powershell
 python -m unittest discover -s tests -v
-python -m py_compile app.py setup_server.py runtime_paths.py capture\capture.py capture\worker.py capture\health.py capture\redaction.py observability\metrics.py tracking\reid.py tracking\visits.py events\interactions.py events\visit_rules.py events\exit_watcher.py recording\continuous.py recording\cases.py recording\review.py integrations\outbox.py integrations\telegram.py
+python -m py_compile app.py setup_server.py runtime_paths.py capture\capture.py capture\worker.py capture\health.py capture\redaction.py observability\metrics.py scripts\relatorio_piloto.py scripts\benchmark_detector.py scripts\exportar_openvino.py tracking\reid.py tracking\visits.py events\interactions.py events\visit_rules.py events\exit_watcher.py recording\continuous.py recording\cases.py recording\review.py integrations\outbox.py integrations\telegram.py
 git status --short
 ```
 
 Não inclua ambiente virtual, clipes, estados de execução, caches, builds ou credenciais no commit. O `.gitignore` do projeto já cobre esses artefatos. Se um cliente fornecer uma configuração real, remova usuários, senhas, IPs públicos e URLs privadas antes de compartilhá-la.
+
+## Motor de inferência do detector
+
+O detector de pessoas e objetos (`yolov8n`) roda por padrão com o **OpenVINO**, o motor da Intel para CPU que o projeto já usa na reidentificação. Os pesos são os mesmos do `models/yolov8n.pt`, só convertidos, então as detecções e as regras não mudam. Num teste limitado a 4 processadores lógicos de um i5-11400H, simulando um mini PC, o tempo por análise caiu de cerca de 60 ms (PyTorch) para 34 ms. Com 4 câmeras a 5 análises por segundo, a carga estimada passou de 1,20 (acima da capacidade) para 0,69, dentro da meta de 70% da seção 9.1.
+
+- O modelo convertido fica em `models/yolov8n_openvino_model/`, ignorado pelo Git. Em desenvolvimento, gere-o com `.\venv\Scripts\python.exe scripts\exportar_openvino.py`; a build o gera sozinha para o instalador.
+- Sem essa pasta, ou se ela não carregar, o núcleo usa o PyTorch e registra o motivo no `core-*.log`. O log de início sempre informa o motor em uso (`Detector: motor OpenVINO`).
+- Para forçar o PyTorch, defina `VIGILAI_DETECTOR_BACKEND=pytorch` no ambiente ou no `config\vigilai.env` da pasta de dados e reinicie o núcleo. O modelo é exportado para `detector.imgsz` igual a 640; com outro valor, o núcleo usa o PyTorch até o modelo ser exportado de novo com `--imgsz`.
+
+### Benchmark do detector
+
+`scripts\benchmark_detector.py` compara os dois motores na máquina em que roda, passando pelo mesmo `Detector.detect` do núcleo, com o rastreamento. O objetivo é confirmar, no hardware candidato a mini PC, que o OpenVINO é a escolha certa e quantas câmeras cabem na meta de CPU.
+
+```powershell
+.\venv\Scripts\python.exe scripts\benchmark_detector.py --video clipe.mp4 --cameras 4 --fps 5
+.\venv\Scripts\python.exe scripts\benchmark_detector.py --cpus 4     # simula um computador com 4 processadores lógicos
+```
+
+O resultado mostra o tempo mediano e o p95 de cada motor, a carga estimada para as câmeras informadas (segundos de processamento por segundo de vídeo; 1,0 ocupa todo o tempo do núcleo) e uma conclusão: qual motor usar e se a carga fica abaixo de 0,7. Sem `--video`, o script usa um clipe de `events/clips` ou quadros sintéticos; o conteúdo da imagem quase não altera o tempo. `--json` grava os números. A carga não inclui decodificação, gravação nem reidentificação, então a real é um pouco maior. Na versão instalada, sem Python, a mesma comparação é feita pelas métricas: anote `analysis_ms_avg` em `logs\metricas`, troque o motor com `VIGILAI_DETECTOR_BACKEND`, reinicie o núcleo e compare.
 
 ## Build para distribuição
 

@@ -44,3 +44,6 @@ tempCodeRunnerFile.py
 # Sistema operacional
 .DS_Store
 Thumbs.db
+
+# Modelo de detecção convertido para OpenVINO (gerado por scripts/exportar_openvino.py e pela build)
+models/*_openvino_model/

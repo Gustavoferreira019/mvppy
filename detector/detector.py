@@ -1,7 +1,15 @@
 from dataclasses import dataclass
+import logging
+import os
+from pathlib import Path
 
 import numpy as np
-from ultralytics import YOLO
+import yaml
+
+# Ultralytics tries to pip-install missing packages by default. On a client
+# computer that must never happen; a missing engine falls back to PyTorch.
+os.environ.setdefault("YOLO_AUTOINSTALL", "false")
+from ultralytics import YOLO  # noqa: E402
 from ultralytics.engine.results import Boxes
 from ultralytics.trackers.byte_tracker import BYTETracker
 from ultralytics.utils import IterableSimpleNamespace
@@ -19,10 +27,68 @@ class Detection:
 # Compatibilidade com integrações antigas que importavam Person.
 Person = Detection
 
+LOGGER = logging.getLogger("vigilai.detector")
+BACKEND_ENV = "VIGILAI_DETECTOR_BACKEND"
+BACKENDS = ("openvino", "pytorch")
+DEFAULT_BACKEND = "openvino"
+
+
+def openvino_model_dir(model_path):
+    """Pasta gerada pela exportação do Ultralytics ao lado do .pt."""
+    path = Path(model_path)
+    return path if path.name.endswith("_openvino_model") else path.with_name(f"{path.stem}_openvino_model")
+
+
+def resolve_model_source(model_path, imgsz=640, backend=None):
+    """Choose the inference engine; return (path, backend, reason for a fallback).
+
+    OpenVINO runs the same weights converted for Intel CPUs, so the detections
+    feed the same rules. It is the default because it was about twice as fast
+    on a small CPU; PyTorch stays available and is the automatic fallback.
+    """
+    requested = str(backend or os.environ.get(BACKEND_ENV) or DEFAULT_BACKEND).strip().casefold()
+    if requested not in BACKENDS:
+        reason = f"motor desconhecido {requested!r} em {BACKEND_ENV}; usando {DEFAULT_BACKEND}"
+        LOGGER.warning("Detector: %s", reason)
+        requested = DEFAULT_BACKEND
+    path = Path(model_path)
+    pytorch_path = path.with_name(path.name.removesuffix("_openvino_model") + ".pt")         if path.name.endswith("_openvino_model") else path
+    if requested == "pytorch":
+        return str(pytorch_path), "pytorch", None
+    directory = openvino_model_dir(path)
+    metadata_path = directory / "metadata.yaml"
+    if not metadata_path.is_file() or not any(directory.glob("*.xml")):
+        return str(pytorch_path), "pytorch", f"modelo OpenVINO ausente em {directory.name}"
+    try:
+        metadata = yaml.safe_load(metadata_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return str(pytorch_path), "pytorch", "metadados do modelo OpenVINO ilegíveis"
+    exported = metadata.get("imgsz") or []
+    if exported and list(exported) != [int(imgsz), int(imgsz)]:
+        # The exported network has a fixed input size; a different imgsz in the
+        # configuration would silently change accuracy.
+        return str(pytorch_path), "pytorch", (
+            f"modelo OpenVINO exportado para {exported[0]} px e configuração pede {imgsz} px")
+    return str(directory), "openvino", None
+
 
 class Detector:
-    def __init__(self, model_path: str, confidence: float, imgsz: int = 640, classes=None):
-        self.model = YOLO(model_path)
+    def __init__(self, model_path: str, confidence: float, imgsz: int = 640, classes=None, backend=None):
+        source, self.backend, reason = resolve_model_source(model_path, imgsz, backend)
+        if self.backend == "openvino":
+            try:
+                self.model = YOLO(source, task="detect")
+            except Exception:
+                LOGGER.exception("Detector: falha ao carregar o modelo OpenVINO; usando PyTorch")
+                source, self.backend, reason = resolve_model_source(model_path, imgsz, "pytorch")
+                reason = "falha ao carregar o modelo OpenVINO"
+        if self.backend == "pytorch":
+            self.model = YOLO(source)
+        if reason:
+            LOGGER.warning("Detector: usando PyTorch (%s)", reason)
+        LOGGER.info("Detector: motor %s, modelo %s", "OpenVINO" if self.backend == "openvino" else "PyTorch",
+                    Path(source).name)
+        self.model_source = source
         self.confidence = confidence
         self.imgsz = imgsz
         self.class_names = {

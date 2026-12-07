@@ -338,7 +338,7 @@ def versioned_document(source: Path, build_name: str) -> str:
 
 
 def stage_program(target: Path, configurator: Path, core: Path, receiver_binary: Path,
-                  winsw: tuple[Path, Path], metadata: dict) -> None:
+                  winsw: tuple[Path, Path], metadata: dict, openvino_model: Path | None = None) -> None:
     """Lay out what the installer copies to Program Files."""
     shutil.copytree(configurator, target / "configurator")
     shutil.copytree(core, target / "core")
@@ -350,6 +350,10 @@ def stage_program(target: Path, configurator: Path, core: Path, receiver_binary:
     for model in ("yolov8n.pt", "person-reidentification-retail-0287.xml",
                   "person-reidentification-retail-0287.bin", "LICENSE-open-model-zoo.txt", "README.md"):
         shutil.copy2(ROOT / "models" / model, models / model)
+    if openvino_model is not None:
+        # Same weights converted for the default OpenVINO engine; without this
+        # folder the core falls back to PyTorch.
+        shutil.copytree(openvino_model, models / openvino_model.name)
     # A build must always start clean. The developer's runtime
     # config/config.yaml can contain real cameras and credentials, so only the
     # empty template ships; the installer copies it to the data folder and the
@@ -396,7 +400,7 @@ def check_prerequisites() -> Path:
 def run_build(args: argparse.Namespace, log: BuildLog) -> None:
     package_stem = f"VigilAI-{args.name}"
     metadata = build_metadata(args.name)
-    total = 5 if args.skip_tests else 6
+    total = 6 if args.skip_tests else 7
     step = 0
 
     def next_step(title: str) -> None:
@@ -421,6 +425,12 @@ def run_build(args: argparse.Namespace, log: BuildLog) -> None:
 
     clean_work_directory()
     WORK.mkdir()
+    next_step("Modelo de detecção convertido para OpenVINO")
+    log.run([sys.executable, str(ROOT / "scripts" / "exportar_openvino.py"),
+             "--modelo", str(ROOT / "models" / "yolov8n.pt"), "--destino", str(WORK / "openvino")],
+            failure="A conversão do modelo para OpenVINO falhou")
+    openvino_model = WORK / "openvino" / "yolov8n_openvino_model"
+
     next_step("Painel (VigilAI-Config) com PyInstaller")
     configurator = pyinstaller(log, "VigilAI-Config", "setup_server.py",
                                "--add-data", f"{ROOT / 'ui' / 'rtmp_setup.js'};ui",
@@ -435,7 +445,7 @@ def run_build(args: argparse.Namespace, log: BuildLog) -> None:
 
     next_step("Instalador com o Inno Setup")
     staged = WORK / package_stem
-    stage_program(staged, configurator, core, receiver_binary, winsw, metadata)
+    stage_program(staged, configurator, core, receiver_binary, winsw, metadata, openvino_model)
     installer_name = f"{package_stem}-Setup"
     log.run([str(iscc),
              f"/DAppVersion={args.name}", f"/DNumericVersion={numeric_version(args.name)}",

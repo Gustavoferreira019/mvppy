@@ -1,7 +1,9 @@
 VIGIL.AI — NOTAS DA VERSÃO
-Versão Alpha 0.4.0
+Versão Alpha 0.4.1
 
 O QUE MUDOU DESDE A 0.3.3
+
+A 0.4.0 não chegou a ser distribuída; seu conteúdo faz parte desta versão.
 
 INSTALAÇÃO
 
@@ -9,7 +11,13 @@ INSTALAÇÃO
 - O monitoramento e o painel rodam como serviços do Windows. Eles iniciam quando o computador liga, mesmo sem login, e o Windows os reinicia se pararem. Fechar o navegador não interrompe o monitoramento.
 - O painel, o manual e as notas da versão ficam no menu Iniciar. A desinstalação pelo Painel de Controle pergunta se a configuração e as gravações devem ser mantidas.
 - A pasta de dados fica acessível só para administradores do computador, porque guarda gravações e dados de acesso às câmeras.
-- Na versão instalada, a janela de vídeo local não é exibida, porque o monitoramento roda como serviço. Use as prévias do painel.
+- Abrir monitoramento mostra o vídeo ao vivo da câmera numa aba do navegador, também na versão instalada.
+
+ATIVAÇÃO DA LOJA
+
+- Uma loja nova, ou atualizada sem o checklist concluído, começa em configuração: câmeras, prévias e eventos de detecção funcionam, mas ocorrências e alertas só começam depois da ativação.
+- A ativação, na tela Ativação da loja, confere a cobertura de Entrada, Produtos, Totem e Saída, o teste de percurso na loja e um clipe de teste confirmado no Telegram pela pessoa responsável pela revisão.
+- O novo tipo de área Porta registra Entrada e Saída pelo sentido em que a pessoa cruza a linha, configurado com uma seta para cada sentido.
 
 NÍVEIS DAS OCORRÊNCIAS
 
@@ -34,6 +42,10 @@ RETENÇÃO
 - O painel informa a data de remoção e bloqueia a exportação de casos vencidos.
 - Incidentes comuns por área passam a ser removidos 7 dias após a gravação.
 - Casos gravados por versões anteriores mantêm a política antiga até o técnico confirmar a migração.
+
+DESEMPENHO
+
+- A detecção de pessoas e objetos passou a usar o OpenVINO, otimizado para processadores Intel. Num teste que simula um computador simples, a análise ficou cerca de 1,8 vez mais rápida, o que permite acompanhar 4 câmeras com folga. O que o sistema detecta não muda.
 
 DIAGNÓSTICO
 
