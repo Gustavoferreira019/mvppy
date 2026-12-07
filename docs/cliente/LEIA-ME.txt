@@ -3,29 +3,33 @@ Versão Alpha 0.3.3
 
 1. SOBRE O VIGIL.AI
 
-O VIGIL.AI monitora câmeras, identifica pessoas e objetos configurados dentro de uma área definida e grava um clipe quando uma entrada é detectada. Ele foi pensado para lojas, apartamentos, escritórios e outros ambientes que precisam acompanhar áreas específicas.
+O VIGIL.AI monitora câmeras, identifica pessoas e objetos configurados dentro de áreas definidas e grava clipes de ocorrências. O primeiro piloto foi pensado para minimercados autônomos, sem atendente, onde o cliente se atende no totem e o responsável acompanha possíveis perdas.
 
 Esta versão Alpha funciona localmente no computador. O processamento, os vídeos e os eventos ficam no próprio equipamento. O sistema identifica pessoas e algumas classes genéricas de objetos; ele não confirma sozinho que ocorreu um furto e não substitui a avaliação de um responsável.
 
 2. INSTALAÇÃO E ABERTURA
 
-1. Extraia o ZIP do VIGIL.AI recebido para uma pasta do computador.
-2. Mantenha todos os arquivos e subpastas juntos.
-3. Clique duas vezes no executável `VigilAI-...exe` dessa versão.
-4. O navegador abrirá o painel em `http://127.0.0.1:8765`.
+1. Execute `VigilAI-...-Setup.exe` com uma conta de administrador.
+2. Mantenha a pasta do programa sugerida e escolha a pasta de dados, por padrão `C:\ProgramData\VIGIL.AI`. A configuração, as gravações e os logs ficam nela. Escolha um disco com espaço para as gravações.
+3. Ao final, o painel abre em `http://127.0.0.1:8765`. Depois, use o atalho **Painel do VIGIL.AI** no menu Iniciar. Este manual e as notas da versão também ficam no menu Iniciar, na pasta VIGIL.AI.
 
-O pacote já contém os componentes necessários.
+O VIGIL.AI passa a funcionar como serviço do Windows. Ele inicia sozinho quando o computador liga, mesmo sem ninguém fazer login, e é reiniciado automaticamente se parar. Fechar o navegador não interrompe o monitoramento.
 
-A instalação começa sem nenhuma câmera cadastrada. Depois que você salvar uma câmera, o cadastro fica guardado no computador. Ao fechar e abrir o VIGIL.AI novamente, as fontes, zonas e demais configurações salvas retornam automaticamente.
-O cliente não precisa instalar Python. O programa principal precisa permanecer aberto para analisar as câmeras e gravar eventos. Fechar apenas a janela de vídeo não interrompe o monitoramento.
+Para atualizar, execute o instalador da nova versão no mesmo computador. Mantenha a mesma pasta de dados: câmeras, áreas, gravações e o vínculo do Telegram são preservados.
 
-Se o navegador não abrir, acesse o endereço acima manualmente. Se o programa fechar ou mostrar uma mensagem de erro, consulte `core\logs\launcher_error.log` e os arquivos mais recentes `core\logs\core-*.log` e `core\logs\configurator-*.log` na pasta extraída do programa.
+Para desinstalar, use **Painel de Controle → Programas e Recursos** (ou **Configurações → Aplicativos**) e escolha **VIGIL.AI**. A desinstalação pergunta se a configuração e as gravações devem ser apagadas. Mantenha-as para reinstalar depois. Apague-as quando o computador deixar a loja, porque as gravações são dados pessoais.
+
+Se o computador usava uma versão anterior distribuída em ZIP, peça ao técnico para migrar a configuração e as gravações antes de apagar a pasta antiga.
+
+O instalador já contém os componentes necessários, e o cliente não precisa instalar Python. A instalação começa sem nenhuma câmera cadastrada. Depois que você salvar uma câmera, o cadastro fica guardado no computador e retorna automaticamente após reiniciar.
+
+Se o navegador não abrir, acesse o endereço acima manualmente. Os registros de diagnóstico ficam em `logs\` dentro da pasta de dados. Consulte os arquivos mais recentes `core-*.log` e `configurator-*.log`.
 
 3. PRIMEIRO CADASTRO
 
 No menu superior, escolha **Adicionar câmera**. O cadastro possui três etapas:
 
-1. **Fonte e conexão:** informe um nome fácil de reconhecer, como `Entrada`, `Caixa` ou `Estoque`, escolha o tipo de fonte e preencha os dados exibidos. Para RTSP ou URL de leitura RTMP/RTMPS, clique em **Testar conexão**. Para uma câmera que envia RTMP, clique em **Gerar endereço para câmera**, configure o endereço na câmera e aguarde a confirmação de vídeo. O estado aparece na própria etapa.
+1. **Fonte e conexão:** informe um nome fácil de reconhecer, como `Entrada`, `Totem` ou `Estoque`, escolha o tipo de fonte e preencha os dados exibidos. Para RTSP ou URL de leitura RTMP/RTMPS, clique em **Testar conexão**. Para uma câmera que envia RTMP, clique em **Gerar endereço para câmera**, configure o endereço na câmera e aguarde a confirmação de vídeo. O estado aparece na própria etapa.
 2. **Áreas e detecções:** depois que a conexão funcionar, clique em **Continuar para áreas**. Confira a prévia, escolha as detecções e desenhe as áreas que serão monitoradas. Em telas grandes, a prévia fica ao lado dos controles.
 3. **Revisar e salvar:** confira o resumo, ajuste os tempos de gravação e clique em **Salvar configuração**.
 
@@ -53,7 +57,7 @@ Se o aplicativo pedir servidor e chave em campos separados, use o endereço até
 
 NVR
 
-Um NVR com oito canais não significa que os oito canais serão monitorados automaticamente. Cadastre cada canal desejado como uma câmera separada, por exemplo `NVR Entrada`, `NVR Caixa` e `NVR Estoque`.
+Um NVR com oito canais não significa que os oito canais serão monitorados automaticamente. Cadastre cada canal desejado como uma câmera separada, por exemplo `NVR Entrada`, `NVR Totem` e `NVR Estoque`.
 
 Cada canal cadastrado terá sua própria zona, estado e gravação. Canais que não forem cadastrados não entram no processamento.
 
@@ -104,17 +108,17 @@ Marcar uma classe não confirma um furto. A classe passa a ser elegível para ge
 
 7.2. ÁREAS MONITORADAS
 
-No bloco **Áreas monitoradas**, informe um nome, escolha um tipo e desenhe ou ajuste os limites da área. Use nomes claros, como `Prateleira de bebidas`, `Caixa 1`, `Entrada principal` ou `Saída lateral`.
+No bloco **Áreas monitoradas**, informe um nome, escolha um tipo e desenhe ou ajuste os limites da área. Use nomes claros, como `Prateleira de bebidas`, `Totem 1`, `Entrada principal` ou `Saída lateral`.
 
 Os tipos servem para organizar e identificar as áreas na prévia:
 
 - **Área de interesse:** região geral que deve ser observada;
 - **Produtos:** prateleira, expositor ou ponto de mercadorias;
-- **Caixa:** área de pagamento;
+- **Totem:** área do autoatendimento;
 - **Entrada:** ponto de acesso ao ambiente;
 - **Saída:** ponto de saída do ambiente.
 
-Os tipos identificam e colorem as áreas na prévia. **Produtos**, **Caixa** e **Saída** também alimentam as regras experimentais de possíveis ocorrências. Configure a área Produtos sobre o expositor, Caixa sobre o lugar onde a pessoa permanece ao pagar e Saída sobre a passagem final. Entrada e Área de interesse ajudam a descrever o percurso e registrar eventos comuns.
+Os tipos identificam e colorem as áreas na prévia. **Produtos**, **Totem** e **Saída** também alimentam as regras experimentais de possíveis ocorrências. Configure a área Produtos sobre o expositor, Totem sobre o lugar onde a pessoa usa o autoatendimento e Saída sobre a passagem final. Entrada e Área de interesse ajudam a descrever o percurso e registrar eventos comuns.
 
 Para trabalhar com mais de uma área, clique em **Adicionar outra área**. Selecione a etiqueta da área para editar seus dados. Use **Excluir área selecionada** para removê-la. A câmera precisa manter pelo menos uma área monitorada. Depois de salvar, as áreas aparecem na janela de monitoramento. O MP4 salvo atualmente não mostra essas marcações.
 
@@ -128,7 +132,7 @@ Ao caminhar da Entrada para Produtos e depois para Saída, a mesma pessoa rastre
 
 O arquivo JSON do clipe mostra essa sequência de áreas. Se a pessoa permanecer na mesma área, não são gerados eventos contínuos; o intervalo de proteção evita repetições da mesma entrada.
 
-O tipo **Produtos** permite observar alguns objetos genéricos se movimentando perto de pessoas. O tipo **Caixa** conta o tempo observado com cada item, e **Saída** pode encerrar uma visita após a pessoa desaparecer da imagem sem reaparecer por alguns segundos. O sistema pode abrir um caso para revisão; essa sequência não comprova pagamento nem furto.
+O tipo **Produtos** permite observar alguns objetos genéricos se movimentando perto de pessoas. O tipo **Totem** conta o tempo observado com cada item, e **Saída** pode encerrar uma visita após a pessoa desaparecer da imagem sem reaparecer por alguns segundos. O sistema pode abrir um caso para revisão; essa sequência não comprova pagamento nem furto.
 
 8. EVENTOS E CLIPES
 
@@ -138,7 +142,7 @@ Os arquivos ficam organizados por câmera em:
 
 `events\\clips\\NomeDaCamera\\`
 
-No pacote Windows, procure essa pasta dentro de `core\\events\\clips\\`. Na execução pelo código-fonte, ela fica em `events\\clips\\` na raiz do projeto.
+Na versão instalada, procure essa pasta em `events\\clips\\` dentro da pasta de dados (padrão `C:\\ProgramData\\VIGIL.AI`). Na execução pelo código-fonte, ela fica em `events\\clips\\` na raiz do projeto.
 
 Dentro dessa pasta:
 
@@ -147,23 +151,29 @@ Dentro dessa pasta:
 - `Varanda\\area.json`: dados da área configurada chamada `Varanda`;
 - `Varanda\\event_....json`: referência para cada incidente que passou por `Varanda`.
 
-Cada área configurada recebe sua própria pasta, usando o nome dado no painel. Os vídeos ficam guardados uma única vez na pasta do incidente, em MP4/H.264. Os eventos e as áreas ficam descritos nos metadados; as caixas de cada quadro não são preservadas. Incidentes comuns são removidos após 30 dias, salvo ajuste técnico.
+Cada área configurada recebe sua própria pasta, usando o nome dado no painel. Os vídeos ficam guardados uma única vez na pasta do incidente, em MP4/H.264. Os eventos e as áreas ficam descritos nos metadados; as caixas de cada quadro não são preservadas. Novos incidentes comuns vencem 7 dias após a gravação.
 
 Os arquivos são salvos no computador que executa o VIGIL.AI. Garanta espaço livre suficiente em disco. O programa precisa estar aberto para detectar movimentos e gerar novos eventos.
 
 8.1. OCORRÊNCIAS PARA REVISÃO
 
-Quando as áreas Produtos, Caixa e Saída estão configuradas, o piloto tenta associar a mesma pessoa entre câmeras e acompanha somente objetos genéricos que o modelo consegue ver: garrafa, copo, notebook e celular. Uma retirada, transferência, devolução ou possível ocultação é uma hipótese produzida a partir do movimento e da proximidade na imagem. Itens pequenos, latas, marcas e produtos específicos podem não ser detectados. Roupa e mochila podem ocultar totalmente um item; nesse caso o sistema não comprova o que aconteceu.
+Quando as áreas Produtos, Totem e Saída estão configuradas, o piloto tenta associar a mesma pessoa entre câmeras e acompanha somente objetos genéricos que o modelo consegue ver: garrafa, copo, notebook e celular. Uma retirada, transferência, devolução ou possível ocultação é uma hipótese produzida a partir do movimento e da proximidade na imagem. Itens pequenos, latas, marcas e produtos específicos podem não ser detectados. Roupa e mochila podem ocultar totalmente um item; nesse caso o sistema não comprova o que aconteceu.
 
-Ao observar uma pessoa com um item associado deixando a área Saída, o VIGIL.AI aguarda alguns segundos para verificar se ela reaparece. Se não houver passagem observada no Caixa, se o tempo observado com aquele item no Caixa for inferior ao limite configurado ou houver indício de ocultação, cria uma **possível ocorrência para revisão**. Passar pelo Caixa não comprova pagamento. Sair da imagem também não comprova que a pessoa deixou o comércio; por isso toda ocorrência precisa ser conferida por alguém.
+Ao observar uma pessoa com um item associado deixando a área Saída, o VIGIL.AI aguarda alguns segundos para verificar se ela reaparece. Se não houver passagem observada no Totem, se o tempo observado com aquele item no Totem for inferior ao limite configurado ou houver indício de ocultação, cria uma **possível ocorrência para revisão**. O sistema ainda não recebe dados de transações: passar pelo Totem ou permanecer ali não comprova pagamento. Sair da imagem também não comprova que a pessoa deixou o comércio; por isso toda ocorrência precisa ser conferida por alguém.
 
-Abra **Revisar ocorrências** no topo do painel. **Baixar clipe da ocorrência** salva o MP4; **Exportar caso completo** gera um ZIP com vídeo, segmentos usados, JSONs, resumo e hashes SHA-256. Os hashes ajudam a detectar alterações feitas após a exportação, sem certificar a origem da câmera. O clipe padrão mostra 15 segundos antes e 15 depois da saída observada e não representa a visita completa. A duração é configurável de 2 a 60 segundos por câmera. Classifique como **Possível furto**, **Furto confirmado pelo revisor**, **Alarme falso** ou **Inconclusivo**. A decisão humana não treina o modelo automaticamente.
+As ocorrências recebem um nível automático. **Revisar** indica ausência de passagem observada no Totem ou possível ocultação: gera alerta no Telegram, se configurado. **Atenção** indica apenas tempo curto no Totem ou associação incerta entre pessoa, item ou câmeras: fica no painel sem aviso imediato, por padrão. Se houver os dois tipos de indício no mesmo caso, prevalece Revisar, exceto quando não está claro quem estava com o item: nesse caso a ocorrência fica em Atenção, porque o mais comum é um grupo em que uma pessoa paga por todos. Na aba Telegram, o instalador pode optar por enviar também Atenção e por silenciar alertas de casos em um intervalo do dia. Mesmo durante o silêncio, o caso e o clipe ficam no painel; a mensagem não é enviada depois. O silêncio não desativa avisos técnicos sobre câmera sem imagem. Esses níveis não confirmam pagamento nem furto.
 
-As ocorrências ficam em core\events\clips\cases\C-... no pacote Windows. Cada caso contém caso.json, revisao.json após classificação, segmentos usados e evidencia.mp4. O buffer temporário mantém até 15 minutos por câmera. Casos não revisados, possíveis furtos e inconclusivos são apagados após 30 dias do evento; alarmes falsos, 7 dias após a revisão; furtos confirmados pelo revisor, 90 dias após a revisão. O técnico pode ajustar esses prazos. **Preservar caso** suspende a exclusão automática. A lixeira exclui qualquer caso localmente após confirmação, inclusive os preservados. A exclusão não apaga gravações do DVR/NVR nem mensagens já entregues ao Telegram.
+Abra **Revisar ocorrências** no topo do painel. **Baixar clipe da ocorrência** salva o MP4; **Exportar caso completo** gera um ZIP com vídeo, segmentos usados, JSONs, resumo e hashes SHA-256. Os hashes ajudam a detectar alterações feitas após a exportação, sem certificar a origem da câmera. O clipe padrão mostra 15 segundos antes e 15 depois da saída observada e não representa a visita completa. A duração é configurável de 2 a 60 segundos por câmera. Classifique como **Não pago** (responsável confirmou ausência de pagamento), **Pago** (pagamento conferido), **Alarme falso** (não houve retirada) ou **Inconclusivo** (imagem insuficiente). Correções feitas no painel mantêm o histórico. A decisão humana não treina o modelo automaticamente.
 
-Um técnico pode ativar o envio opcional ao Telegram. Crie um grupo privado somente para as pessoas autorizadas a receber as imagens deste comércio e adicione o bot indicado pelo técnico. No painel, abra a aba **Telegram**. O técnico gera um código temporário, você envia o comando mostrado no próprio grupo e ele clica em **Verificar grupo**. Uma mensagem confirma que este grupo foi vinculado. Use **Enviar mensagem de teste** para conferir o destino. Não é necessário informar seu número de telefone ao VIGIL.AI. Cada instalação do piloto atende um cliente e um grupo por vez; para trocar o grupo, faça um novo vínculo.
+As ocorrências ficam em core\events\clips\cases\C-... no pacote Windows. Cada caso contém caso.json, revisao.json após classificação, segmentos usados e evidencia.mp4. O buffer temporário mantém até 15 minutos por câmera. Novas ocorrências vencem 30 dias após o evento. Para alarmes falsos, vale o primeiro prazo entre 7 dias após a revisão e 30 dias após o evento. **Preservar caso** estende a retenção para até 90 dias após o evento. O painel informa a data e bloqueia a exportação após o vencimento. O acervo anterior mantém a política legada até que o técnico confirme a migração. A lixeira permite excluir um caso antes do prazo. Cópias baixadas, mensagens já entregues ao Telegram e gravações do DVR/NVR têm gestão separada.
 
-Nesse modo, o grupo recebe primeiro um aviso de possível ocorrência e depois o clipe, quando terminar a gravação dos segundos posteriores ao evento, se o arquivo tiver até 8 MB. Se ultrapassar esse limite interno ou o envio falhar, use **Revisar ocorrências** no computador do VIGIL.AI. O envio começa desligado e o técnico precisa configurar o token do bot antes de fazer o vínculo. A classificação humana feita no painel não altera automaticamente o modelo de IA. Retire do grupo quem deixar de ter autorização para ver os vídeos.
+Um técnico pode ativar o envio opcional ao Telegram. Crie um grupo privado somente para as pessoas autorizadas a receber as imagens deste comércio e adicione o bot indicado pelo técnico. No painel, abra a aba **Telegram**. O instalador informa o **nome da loja**: após salvar, ele fica bloqueado para evitar edição acidental; use **Corrigir nome** para uma alteração explícita. O técnico gera um código temporário e a pessoa que ficará responsável por concluir os casos envia o comando mostrado no próprio grupo. Ao clicar em **Verificar grupo**, o sistema vincula o grupo e a conta dessa pessoa no Telegram. Não é necessário criar usuário no VIGIL.AI nem informar número de telefone. Use **Enviar mensagem de teste** para conferir o destino. Para trocar a pessoa responsável ou o grupo, desvincule e faça um novo vínculo.
+
+Quando um caso tem envio habilitado, o grupo recebe primeiro um aviso com loja, horário, câmera e indícios observados; depois recebe o clipe, quando terminar a gravação dos segundos posteriores ao evento, se o arquivo tiver até 8 MB. A conta vinculada pode tocar em **Não pago**, **Pago** ou **Alarme falso** na mensagem de evidência. Outros membros do grupo não conseguem concluir o caso pelos botões. **Inconclusivo** e correções ficam no painel local, que ainda não tem contas de usuário. Se o clipe ultrapassar o limite de 8 MB ou o envio falhar, use **Revisar ocorrências** no computador do VIGIL.AI. No modo de bot próprio, o envio começa desligado e o técnico precisa configurar o token do bot antes de fazer o vínculo. A classificação humana não altera automaticamente o modelo de IA. Retire do grupo quem deixar de ter autorização para ver os vídeos.
+
+Uma próxima instalação pode usar o **bot compartilhado VIGIL.AI**, se o serviço central estiver provisionado pelo operador. Nesse modo, o instalador salva o nome da loja nesta mesma aba, cria o grupo privado, usa o link exclusivo exibido no painel para adicionar o bot e inclui as pessoas do cliente. O vínculo acontece automaticamente e o token do bot não é configurado na loja. Para habilitar os botões de revisão, um administrador responde a uma mensagem do responsável com /revisor@NomeDoBot. O sistema registra a conta que revisou e mostra a data e a hora da conclusão. Esse serviço central não faz parte do pacote Alpha 0.3.3 e precisa estar disponível para que o modo compartilhado funcione.
+
+O VIGIL.AI envia até 10 casos por hora com alerta imediato. Ao fim de uma hora com excedentes, o bot envia um resumo. A pessoa responsável pode responder ao resumo com /clipes para receber até cinco evidências prontas por solicitação, enquanto estiverem disponíveis. Avisos de câmera sem imagem seguem separados. Quando o quadro da retirada ainda está disponível, o grupo recebe também uma imagem desse momento. No painel local, casos pendentes por 48 horas ou mais ficam destacados.
 
 9. ESTADOS E PROBLEMAS COMUNS
 
@@ -179,18 +189,18 @@ Edite o cadastro original ou exclua-o antes de tentar usar a mesma fonte novamen
 
 **O navegador não abre**
 
-Abra `http://127.0.0.1:8765` manualmente. Se o painel não responder, confira se o launcher continua aberto e consulte os arquivos recentes `core\logs\configurator-*.log` e `core\logs\configurator-stdio-*.log`.
+Abra `http://127.0.0.1:8765` manualmente. Se o painel não responder, confira em **Serviços** do Windows se **VIGIL.AI Painel** e **VIGIL.AI Núcleo** estão em execução e consulte `logs\configurator-*.log` e `logs\services\` na pasta de dados.
 
 10. DESEMPENHO E PRIVACIDADE
 
 Para várias câmeras, prefira o stream secundário quando disponível, reduza a resolução de exibição e evite abrir muitas janelas de vídeo ao mesmo tempo. Uma GPU compatível pode melhorar a detecção, mas esta versão também pode ser testada em CPU com poucas câmeras.
 
-Os vídeos e as credenciais ficam localmente nesta versão. Proteja a pasta do programa e não compartilhe arquivos de configuração que contenham usuários, senhas, endereços privados ou URLs RTSP/RTMP.
+Os vídeos e as credenciais ficam localmente nesta versão. Na versão instalada, a pasta de dados fica acessível somente para administradores do computador. Proteja a pasta do programa e não compartilhe arquivos de configuração que contenham usuários, senhas, endereços privados ou URLs RTSP/RTMP.
 
 11. LIMITAÇÕES DA VERSÃO ALPHA
 
-Esta versão possui envio opcional para Telegram após configuração técnica. Ainda não possui processamento em nuvem, autenticação de usuários no painel, instalação como serviço do Windows, atualização automática ou confirmação automática de furto.
+Esta versão possui envio opcional para Telegram após configuração técnica. Ainda não possui processamento em nuvem, autenticação de usuários no painel, atualização automática ou remota ou confirmação automática de furto. Na versão instalada, a janela de vídeo local não é exibida, porque o núcleo roda como serviço; use as prévias do painel.
 
 12. SUPORTE PARA TESTE
 
-Ao relatar um problema, informe o tipo da fonte, marca e modelo da câmera ou NVR, mensagem exibida, se a fonte funciona em outro aplicativo e o horário aproximado do problema. Se necessário, envie um trecho do arquivo diário `core\logs\core-*.log` ou `core\logs\configurator-*.log`, conferindo antes se não há senhas, URLs públicas ou dados de acesso.
+Ao relatar um problema, informe o tipo da fonte, marca e modelo da câmera ou NVR, mensagem exibida, se a fonte funciona em outro aplicativo e o horário aproximado do problema. Se necessário, envie um trecho do arquivo diário `logs\core-*.log` ou `logs\configurator-*.log` da pasta de dados, conferindo antes se não há senhas, URLs públicas ou dados de acesso. A pasta `logs\metricas\` guarda medições de desempenho, quedas de câmera e tempo de entrega dos alertas, sem endereços nem senhas, e pode ser enviada ao suporte quando solicitada.

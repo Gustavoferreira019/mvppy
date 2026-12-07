@@ -7,8 +7,11 @@ from uuid import uuid4
 
 
 class CameraHealthMonitor:
-    def __init__(self, path, offline_after_seconds=30):
+    def __init__(self, path, offline_after_seconds=30, on_outage_end=None):
         self.path = Path(path)
+        # Called as on_outage_end(camera_id, since, until) once per finished
+        # outage, short or long, so availability can be computed later.
+        self.on_outage_end = on_outage_end
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.offline_after_seconds = max(1.0, float(offline_after_seconds))
         try:
@@ -42,13 +45,20 @@ class CameraHealthMonitor:
             if outage is None:
                 return None
             if outage.get("alerted"):
-                return "recovered", outage["id"], max(0.0, now - outage["since"])
+                if "until" not in outage:
+                    outage["until"] = now
+                    self._save()
+                return "recovered", outage["id"], max(0.0, outage["until"] - outage["since"])
             del self.outages[camera_id]
             self._save()
+            self._outage_ended(camera_id, outage["since"], now)
             return None
         if outage is None:
             outage = {"id": f"H-{uuid4().hex[:12].upper()}", "since": now, "alerted": False}
             self.outages[camera_id] = outage
+            self._save()
+        elif outage.pop("until", None) is not None:
+            # Fell again before the recovery notice was confirmed: same outage.
             self._save()
         if not outage.get("alerted") and now - outage["since"] >= self.offline_after_seconds:
             return "offline", outage["id"], max(0.0, now - outage["since"])
@@ -66,3 +76,14 @@ class CameraHealthMonitor:
         else:
             raise ValueError("Transição de câmera desconhecida")
         self._save()
+        if kind == "recovered":
+            self._outage_ended(camera_id, outage["since"], outage.get("until", time.time()))
+
+    def _outage_ended(self, camera_id, since, until):
+        if self.on_outage_end is None:
+            return
+        try:
+            self.on_outage_end(camera_id, float(since), float(until))
+        except Exception:
+            # Measurement must never interfere with camera alerts.
+            pass

@@ -76,8 +76,8 @@ class MultiCameraTrackingTests(unittest.TestCase):
 
     def test_overlapping_product_and_checkout_areas_both_emit_events(self):
         zones = [
-            {"id": "checkout", "name": "Caixa", "type": "checkout", "coordinates": [0, 0, 1, 1]},
-            {"id": "impulse", "name": "Produtos do caixa", "type": "products", "coordinates": [0, 0, 1, 1]},
+            {"id": "checkout", "name": "Totem", "type": "checkout", "coordinates": [0, 0, 1, 1]},
+            {"id": "impulse", "name": "Produtos do totem", "type": "products", "coordinates": [0, 0, 1, 1]},
         ]
         engine = EventEngine([0, 0, 1, 1], zones=zones)
         detection = type("Detected", (), {

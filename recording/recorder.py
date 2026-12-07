@@ -197,6 +197,8 @@ class EventRecorder:
             )
 
     def _finish(self):
+        from .retention import POLICY_VERSION
+
         incident_id = self.incident_id
         event_count = len(self.active_event.get("timeline", []))
         self.writer.release()
@@ -204,6 +206,7 @@ class EventRecorder:
         self.active_event["source_frames"] = len(times)
         self.active_event["source_fps_observed"] = observed_fps(times, self.active_event["video_fps"])
         self.active_event["missing_intervals"] = missing_intervals(times, self.active_event["video_fps"])
+        self.active_event["retention_version"] = POLICY_VERSION
         self.metadata_path.write_text(
             json.dumps(self.active_event, ensure_ascii=False, indent=2), encoding="utf-8"
         )

@@ -3,14 +3,17 @@ import io
 import json
 from pathlib import Path
 import threading
+import time
 import unittest
 import zipfile
 from unittest.mock import patch
 from urllib.parse import urlencode
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from recording.continuous import safe_name
+from recording.retention import DAY, POLICY_VERSION
 from setup_server import SetupHandler
 
 
@@ -25,7 +28,9 @@ class SetupCasesHTTPTests(unittest.TestCase):
                 self.assertEqual(200, response.status)
                 self.assertIn("Ocorrências para revisão", response.read().decode("utf-8"))
             with urlopen(base + "/", timeout=5) as response:
-                self.assertIn("Revisar ocorrências", response.read().decode("utf-8"))
+                page = response.read().decode("utf-8")
+                self.assertIn("Revisar ocorrências", page)
+                self.assertIn("<option value='checkout'>Totem</option>", page)
         finally:
             server.shutdown()
             server.server_close()
@@ -38,7 +43,8 @@ class SetupCasesHTTPTests(unittest.TestCase):
         folder = root / safe_name(case_id)
         folder.mkdir()
         (folder / "caso.json").write_text(
-            json.dumps({"case_id": case_id, "ended_at": 123.0, "video_status": "no_video"}),
+            json.dumps({"case_id": case_id, "ended_at": 123.0, "video_status": "no_video",
+                        "items": [{"reasons": ["caixa_nao_observado"]}]}),
             encoding="utf-8",
         )
         server = ThreadingHTTPServer(("127.0.0.1", 0), SetupHandler)
@@ -51,6 +57,7 @@ class SetupCasesHTTPTests(unittest.TestCase):
                 with urlopen(Request(url, data=body, method="POST"), timeout=5) as response:
                     page = response.read().decode("utf-8")
                 self.assertIn("Alarme falso", page)
+                self.assertIn("totem não observado", page)
                 review = json.loads((folder / "revisao.json").read_text(encoding="utf-8"))
                 self.assertEqual("false_alarm", review["decision"])
         finally:
@@ -68,10 +75,9 @@ class SetupCasesHTTPTests(unittest.TestCase):
         case_id = "C-ABCDEF123456"
         folder = cases_dir / safe_name(case_id)
         folder.mkdir(parents=True)
-        (folder / "caso.json").write_text(
-            json.dumps({"case_id": case_id, "ended_at": 123.0, "video_status": "ready"}),
-            encoding="utf-8",
-        )
+        metadata = {"case_id": case_id, "ended_at": time.time(), "video_status": "ready",
+                    "retention_version": POLICY_VERSION}
+        (folder / "caso.json").write_text(json.dumps(metadata), encoding="utf-8")
         (folder / "evidencia.mp4").write_bytes(b"video")
         server = ThreadingHTTPServer(("127.0.0.1", 0), SetupHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -91,6 +97,12 @@ class SetupCasesHTTPTests(unittest.TestCase):
                 with urlopen(Request(url + "/cases/preserve", data=body, method="POST"), timeout=5):
                     pass
                 self.assertTrue(json.loads((folder / "revisao.json").read_text(encoding="utf-8"))["preserved"])
+                metadata["ended_at"] -= 91 * DAY
+                (folder / "caso.json").write_text(json.dumps(metadata), encoding="utf-8")
+                for route in ("download", "export"):
+                    with self.assertRaises(HTTPError) as expired:
+                        urlopen(f"{url}/cases/{route}?id={case_id}", timeout=5)
+                    self.assertEqual(404, expired.exception.code)
                 body = urlencode({"case_id": case_id, "confirm": case_id}).encode()
                 with urlopen(Request(url + "/cases/delete", data=body, method="POST"), timeout=5):
                     pass

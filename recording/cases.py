@@ -4,11 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from pathlib import Path
+import re
 from threading import Lock
 import time
 
 from .continuous import evidence_video_properties, render_case_video, safe_name
 from .timing import missing_intervals, observed_fps
+from .retention import POLICY_VERSION
 
 
 LOGGER = logging.getLogger("vigilai.cases")
@@ -16,6 +18,17 @@ LOGGER = logging.getLogger("vigilai.cases")
 
 def bounded_clip_seconds(value):
     return min(max(int(value), 2), 60)
+
+
+def parse_quiet_hours(start, end):
+    """Return minute-of-day bounds, or None when notification silence is off."""
+    start, end = str(start or "").strip(), str(end or "").strip()
+    if not start and not end:
+        return None
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start) or not re.fullmatch(
+            r"(?:[01]\d|2[0-3]):[0-5]\d", end) or start == end:
+        raise ValueError("Informe início e fim diferentes no formato HH:MM para o horário silencioso")
+    return tuple(int(value[:2]) * 60 + int(value[3:]) for value in (start, end))
 
 
 def select_evidence_windows(case, clip_seconds=30):
@@ -52,7 +65,8 @@ def available_evidence_windows(requested, camera_segments):
 
 
 class CaseManager:
-    def __init__(self, output_dir, review_fps=30, notifier=None, clip_seconds=30):
+    def __init__(self, output_dir, review_fps=30, notifier=None, clip_seconds=30,
+                 notify_attention=False, quiet_hours=None):
         self.directory = Path(output_dir) / "cases"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.pending_directory = Path(output_dir) / "pending_cases"
@@ -60,12 +74,31 @@ class CaseManager:
         self.review_fps = float(review_fps)
         self.clip_seconds = bounded_clip_seconds(clip_seconds)
         self.notifier = notifier
+        self.notify_attention = bool(notify_attention)
+        self.quiet_hours = quiet_hours
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vigilai-case")
         self.lock = Lock()
         self._recover_existing()
 
     def _deleted(self, case_id):
         return (self.pending_directory / f"{safe_name(case_id)}.deleted").exists()
+
+    def _notification_intent(self, case):
+        if "notification_intent" in case:
+            return bool(case["notification_intent"])
+        if self.notifier is None:
+            return False
+        if case.get("severity", "review") == "attention" and not self.notify_attention:
+            return False
+        if self.quiet_hours:
+            from datetime import datetime
+            start, end = self.quiet_hours
+            moment = datetime.fromtimestamp(float(case["ended_at"]))
+            minute = moment.hour * 60 + moment.minute
+            if (start < end and start <= minute < end) or (start > end and
+                    (minute >= start or minute < end)):
+                return False
+        return True
 
     @staticmethod
     def _render_and_commit(destination, start_at, end_at, segments, fps, windows, tile_size):
@@ -144,6 +177,13 @@ class CaseManager:
         """Persist the event now; finish its post-event video later."""
         if self._deleted(case["case_id"]):
             return None
+        case = {"retention_version": POLICY_VERSION, **case, "notification_intent": self._notification_intent(case)}
+        binding = getattr(self.notifier, "chat_id", "")
+        if isinstance(binding, str):
+            case.setdefault("telegram_binding", binding)
+        store_name = getattr(self.notifier, "store_name", "")
+        if isinstance(store_name, str) and store_name and not case.get("store_name"):
+            case = {**case, "store_name": store_name}
         duration = bounded_clip_seconds(self.clip_seconds if clip_seconds is None else clip_seconds)
         pending_path = self.pending_directory / f"{safe_name(case['case_id'])}.json"
         metadata_path = self.directory / safe_name(case["case_id"]) / "caso.json"
@@ -156,13 +196,13 @@ class CaseManager:
             self._write_metadata(metadata_path, {
                 **case, "video_status": "recording", "review_video": None,
                 "clip_seconds_requested": duration,
-                "notification_intent": self.notifier is not None,
+                "notification_intent": case["notification_intent"],
             })
             reasons = sorted({reason for item in case.get("items", []) for reason in item.get("reasons", [])})
             cameras = sorted({str(fact.get("camera_id")) for fact in case.get("facts", []) if fact.get("camera_id")})
             LOGGER.info("Caso %s aberto para revisão: critérios=%s câmeras=%s clipe=%ds",
                         case["case_id"], ",".join(reasons), ",".join(cameras), duration)
-        if self.notifier is not None:
+        if self.notifier is not None and case["notification_intent"]:
             self.notifier.alert(case)
         return pending_path
 
@@ -179,7 +219,7 @@ class CaseManager:
                 if self._deleted(case["case_id"]):
                     pending_path.unlink(missing_ok=True)
                     continue
-                if self.notifier is not None:
+                if self.notifier is not None and self._notification_intent(case):
                     self.notifier.alert(case)
                 self.save(case, visits, recorders, clip_seconds=pending["clip_seconds"])
                 pending_path.unlink()
@@ -191,6 +231,10 @@ class CaseManager:
     def save(self, case, visits, recorders, clip_seconds=None):
         if self._deleted(case["case_id"]):
             return None
+        case = {**case, "notification_intent": self._notification_intent(case)}
+        binding = getattr(self.notifier, "chat_id", "")
+        if isinstance(binding, str):
+            case.setdefault("telegram_binding", binding)
         case_dir = self.directory / safe_name(case["case_id"])
         case_dir.mkdir(parents=True, exist_ok=True)
         existing_path = case_dir / "caso.json"
@@ -199,8 +243,20 @@ class CaseManager:
             if existing.get("video_status") != "recording":
                 LOGGER.info("Caso %s já existe; gravação duplicada ignorada", case["case_id"])
                 return case_dir
+        else:
+            case.setdefault("retention_version", POLICY_VERSION)
         duration = bounded_clip_seconds(self.clip_seconds if clip_seconds is None else clip_seconds)
         windows = select_evidence_windows(case, duration)
+        photo = case_dir / "retirada.jpg"
+        if not photo.is_file():
+            for fact in case.get("facts", []):
+                recorder = recorders.get(str(fact.get("camera_id")))
+                if fact.get("type") == "pickup" and recorder is not None:
+                    try:
+                        if recorder.capture_still(float(fact["occurred_at"]), photo):
+                            break
+                    except (AttributeError, OSError, ValueError):
+                        LOGGER.warning("Caso %s: imagem de retirada indisponível", case["case_id"])
         originals = {}
         camera_segments = {}
         involved_cameras = {str(fact.get("camera_id")) for fact in case.get("facts", []) if fact.get("camera_id")}
@@ -252,6 +308,7 @@ class CaseManager:
             **case,
             "video_status": "processing" if camera_segments else "no_video",
             "review_video": "evidencia.mp4" if camera_segments else None,
+            "pickup_photo": photo.name if photo.is_file() else None,
             "evidence_start_at": start_at,
             "evidence_end_at": end_at,
             "evidence_windows": windows,
@@ -262,19 +319,19 @@ class CaseManager:
             "evidence_tile_size": evidence_size,
             "originals": originals,
             "tracks": tracks,
-            "notification_intent": self.notifier is not None,
+            "notification_intent": case["notification_intent"],
             "coverage_note": "Clipe centrado na saída observada. Lacunas de uma câmera são cortadas; com várias câmeras, as demais continuam e a fonte indisponível é indicada. Os intervalos ausentes constam em evidence_gaps. Não representa a visita completa.",
         }
         metadata_path = case_dir / "caso.json"
         self._write_metadata(metadata_path, metadata)
-        if self.notifier is not None:
+        if self.notifier is not None and case["notification_intent"]:
             try:
                 self.notifier.alert(case)
             except Exception:
                 LOGGER.exception("Não foi possível enfileirar alerta do caso %s", case["case_id"])
         if camera_segments:
             self._submit_render(metadata_path, metadata, camera_segments)
-        elif self.notifier is not None:
+        elif self.notifier is not None and case["notification_intent"]:
             try:
                 self.notifier.unavailable(case["case_id"], "Não houve vídeo disponível para montar a evidência.")
             except Exception:

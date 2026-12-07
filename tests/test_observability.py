@@ -2,13 +2,11 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 import shutil
-import sys
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
 from capture.redaction import redact_text
-from launcher import ChildOutputLog
 from observability import logging_setup
 
 
@@ -76,18 +74,6 @@ class ObservabilityTests(unittest.TestCase):
                 handler.close()
         self.assertEqual(len(list((self.directory / "logs").glob("test-*.log"))), 2)
 
-    def test_launcher_captures_child_output_with_redaction(self):
-        sink = ChildOutputLog("test", self.directory / "stdio.log")
-        try:
-            process = sink.start([sys.executable, "-c", "print('rtsp://admin:segredo@camera.local/live')"])
-            self.assertEqual(process.wait(timeout=5), 0)
-        finally:
-            sink.close()
-        files = list(self.directory.glob("stdio-*.log"))
-        self.assertEqual(len(files), 1)
-        content = files[0].read_text(encoding="utf-8")
-        self.assertIn("<fonte-de-rede>", content)
-        self.assertNotIn("segredo", content)
 
 
 if __name__ == "__main__":

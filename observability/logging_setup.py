@@ -10,13 +10,14 @@ from capture.redaction import RedactingFormatter, install_log_redaction
 
 
 SEGMENT_LIMIT = 10 * 1024 * 1024
-FAMILY_LIMIT = 40 * 1024 * 1024
-RETENTION_DAYS = 14
+# The pilot lasts 30 days; keep its whole period for the final report.
+FAMILY_LIMIT = 100 * 1024 * 1024
+RETENTION_DAYS = 35
 LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
 
 
 class DatedSizeLogHandler(logging.Handler):
-    """One writer per family; keep 14 days and under 50 MiB including the active segment."""
+    """One writer per family; keep 35 days and about 110 MiB including the active segment."""
 
     def __init__(self, directory, family):
         super().__init__()

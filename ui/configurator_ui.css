@@ -63,6 +63,7 @@ main>.intro{font-size:15px;margin-bottom:22px!important}
 #registeredList .camera-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px!important;margin-top:17px}
 #registeredList .camera-card{min-height:67px;padding:14px!important;border-radius:12px!important}
 #telegramSection{max-width:850px;margin:0 auto}
+.hub-link{display:inline-flex;padding:11px 16px;border-radius:9px;background:#4169e1;color:#fff;text-decoration:none;font-weight:700}
 input,select{font-size:14px!important}
 input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid #b9caff!important;outline-offset:2px}
 @media(max-width:850px){main{margin:16px!important;padding:26px!important}.area-layout{grid-template-columns:1fr}.preview-column{position:static;order:-1}.configuration-summary{grid-template-columns:1fr 1fr}}

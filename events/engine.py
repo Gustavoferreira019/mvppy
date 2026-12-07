@@ -62,7 +62,7 @@ class EventEngine:
                 event_key = f"{detection_key}:{zone_id}"
                 previous = self._last_event_at.get(event_key)
                 elapsed = (now - previous).total_seconds() if previous else None
-                # Uma detecção pode estar em Produtos e Caixa ao mesmo tempo.
+                # Uma detecção pode estar em Produtos e Totem ao mesmo tempo.
                 if zone_id in previous_zone_ids or (elapsed is not None and elapsed < self.cooldown_seconds):
                     continue
                 event_label = re.sub(r"[^a-z0-9]+", "_", label).strip("_") or "objeto"

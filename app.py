@@ -9,6 +9,7 @@ import time
 import json
 import hashlib
 import logging
+import os
 import shutil
 from pathlib import Path
 
@@ -25,13 +26,17 @@ from events.exit_watcher import ExitWatcher
 from events.interactions import InteractionExtractor
 from events.visit_rules import VisitCaseEngine
 from integrations.telegram import TelegramNotifier
+from integrations.outbox import prune_cancelled_deliveries
+from integrations.telegram_hub_client import HubTelegramNotifier
 from recording import EventRecorder
-from recording.cases import CaseManager
+from recording.cases import CaseManager, parse_quiet_hours
 from recording.continuous import ContinuousRecorder
 from recording.review import case_directory, cleanup_deleted_cases, prune_cases, prune_generic_incidents
 from tracking import PersonEmbedder, VisitRegistry
 from ui.renderer import Renderer
 from observability.logging_setup import configure_logging
+from observability.metrics import MetricsLog, PerformanceTracker, ResourceMonitor
+from runtime_paths import load_environment_file, resolve_data_dir
 
 
 LOGGER = logging.getLogger("vigilai.core")
@@ -44,11 +49,22 @@ install_log_redaction()
 
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-configure_logging(BASE_DIR, "core", persist=getattr(sys, "frozen", False))
-CONFIG_FILE = BASE_DIR / "config" / "config.yaml"
-RUNTIME_STATUS_FILE = BASE_DIR / "runtime_status.json"
-DISPLAY_CONTROL_FILE = BASE_DIR / "runtime_display.json"
-RUNTIME_PREVIEW_DIR = BASE_DIR / "runtime_previews"
+# BASE_DIR holds the program and its models; DATA_DIR holds configuration,
+# recordings, queues and logs. They differ only in an installed package.
+DATA_DIR = resolve_data_dir(BASE_DIR, install_root=BASE_DIR.parent if getattr(sys, "frozen", False) else None)
+load_environment_file(DATA_DIR)
+configure_logging(DATA_DIR, "core", persist=getattr(sys, "frozen", False))
+CONFIG_FILE = DATA_DIR / "config" / "config.yaml"
+RUNTIME_STATUS_FILE = DATA_DIR / "runtime_status.json"
+DISPLAY_CONTROL_FILE = DATA_DIR / "runtime_display.json"
+RUNTIME_PREVIEW_DIR = DATA_DIR / "runtime_previews"
+METRICS = MetricsLog(DATA_DIR / "logs" / "metricas")
+PERFORMANCE = PerformanceTracker()
+RESOURCES = ResourceMonitor()
+# Both notifiers (direct bot and hub) record delivery time in the metrics.
+TelegramNotifier.metrics = METRICS
+PERFORMANCE_LIVE_SECONDS = 5.0
+PERFORMANCE_SUMMARY_SECONDS = 300.0
 config = load_config(str(CONFIG_FILE))
 detector_config = config["detector"]
 model_path = Path(detector_config["model_path"])
@@ -85,9 +101,22 @@ last_case_flush = 0.0
 last_case_maintenance = float("-inf")
 last_preview_write = {}
 last_failed_config_mtime = -1
+performance_status = {}
+performance_samples = []
+last_performance_live = time.monotonic()
+last_performance_summary = time.monotonic()
+
+
+def record_camera_outage(camera_id, since, until):
+    """Availability history: every outage, alerted or not, with its duration."""
+    METRICS.record("camera_outage", camera_id=str(camera_id), since=round(since, 1),
+                   until=round(until, 1), seconds=round(max(0.0, until - since), 1))
+
+
 camera_health = CameraHealthMonitor(
-    BASE_DIR / "state" / "camera_health.json",
+    DATA_DIR / "state" / "camera_health.json",
     offline_after_seconds=(config.get("pilot", {}) or {}).get("camera_offline_alert_seconds", 30),
+    on_outage_end=record_camera_outage,
 )
 # A visualização é aberta somente quando o usuário solicita pelo painel.
 # O processamento das câmeras continua ativo mesmo sem janela aberta.
@@ -149,6 +178,7 @@ def write_runtime_status(running):
         "errors": capture_errors,
         "capture_states": capture_states,
         "camera_outages": camera_health.outages,
+        "performance": performance_status,
         "display_open": display_enabled,
         "display_camera": display_camera,
         "cross_camera_tracking": {
@@ -183,7 +213,7 @@ def recording_disk_free():
     try:
         output = Path(config.get("recording", {}).get("output_dir", "events/clips"))
         if not output.is_absolute():
-            output = BASE_DIR / output
+            output = DATA_DIR / output
         output.mkdir(parents=True, exist_ok=True)
         return shutil.disk_usage(output).free
     except OSError:
@@ -191,9 +221,8 @@ def recording_disk_free():
 
 
 def poll_camera_health():
+    # Outages are tracked even without Telegram, for the logs and availability.
     notifier = case_manager.notifier if case_manager is not None else None
-    if notifier is None:
-        return
     now = time.time()
     for camera in camera_configs_from(config):
         name = camera["name"]
@@ -208,14 +237,85 @@ def poll_camera_health():
         kind, outage_id, elapsed = transition
         try:
             if kind == "offline":
-                notifier.camera_offline(outage_id, name, elapsed)
+                if notifier is not None:
+                    notifier.camera_offline(outage_id, name, elapsed)
                 LOGGER.warning("Câmera %s sem imagem há %.0f segundos", name, elapsed)
             else:
-                notifier.camera_recovered(outage_id, name, elapsed)
+                if notifier is not None:
+                    notifier.camera_recovered(outage_id, name, elapsed)
                 LOGGER.info("Câmera %s recuperada após %.0f segundos", name, elapsed)
             camera_health.acknowledge(camera_id, kind, outage_id)
         except Exception:
             LOGGER.exception("Falha ao registrar transição de saúde da câmera %s", name)
+
+
+def program_version():
+    """Version recorded by the build in VERSION.json; "desenvolvimento" otherwise."""
+    if not getattr(sys, "frozen", False):
+        return "desenvolvimento"
+    try:
+        return str(json.loads((BASE_DIR.parent / "VERSION.json").read_text(encoding="utf-8")).get("version"))
+    except (OSError, ValueError, AttributeError):
+        return "desconhecida"
+
+
+def _average(values):
+    values = [value for value in values if isinstance(value, (int, float))]
+    return round(sum(values) / len(values), 1) if values else None
+
+
+def update_performance():
+    """Refresh the live performance status and log a summary every 5 minutes."""
+    global performance_status, last_performance_live, last_performance_summary
+    now = time.monotonic()
+    if now - last_performance_live >= PERFORMANCE_LIVE_SECONDS:
+        window, cameras = PERFORMANCE.live.take()
+        for name, capture in captures.items():
+            camera = cameras.setdefault(name, {
+                "frames_per_second": 0.0, "analyses_per_second": 0.0,
+                "analysis_ms_avg": None, "analysis_ms_max": None,
+            })
+            camera["recording_frames_dropped"] = capture.status()["recording_frames_dropped"]
+        resources = RESOURCES.snapshot()
+        performance_status = {"window_seconds": window, "resources": resources, "cameras": cameras}
+        if resources.get("available"):
+            performance_samples.append(resources)
+        last_performance_live = now
+    if now - last_performance_summary < PERFORMANCE_SUMMARY_SECONDS:
+        return
+    window, cameras = PERFORMANCE.summary.take()
+    samples = performance_samples[:]
+    performance_samples.clear()
+    last_performance_summary = now
+    resources = {}
+    if samples:
+        resources = {
+            "total_cpu_percent_avg": _average(sample["total_cpu_percent"] for sample in samples),
+            "total_cpu_percent_max": max(sample["total_cpu_percent"] for sample in samples),
+            "system_cpu_percent_avg": _average(sample["system_cpu_percent"] for sample in samples),
+            "system_cpu_percent_max": max(sample["system_cpu_percent"] for sample in samples),
+            "total_memory_bytes_max": max(sample["total_memory_bytes"] for sample in samples),
+            "system_memory_percent_max": max(sample["system_memory_percent"] for sample in samples),
+            "cpu_count": samples[-1]["cpu_count"],
+        }
+    for name, capture in captures.items():
+        cameras.setdefault(name, {"frames_per_second": 0.0, "analyses_per_second": 0.0,
+                                  "analysis_ms_avg": None, "analysis_ms_max": None})
+        cameras[name]["recording_frames_dropped"] = capture.status()["recording_frames_dropped"]
+    METRICS.record("performance", window_seconds=window, resources=resources, cameras=cameras)
+    if resources:
+        LOGGER.info("Desempenho em %.0f s: CPU do VIGIL.AI média %.1f%% (máx. %.1f%%), "
+                    "CPU do computador média %.1f%% (máx. %.1f%%), memória do VIGIL.AI até %.0f MB",
+                    window, resources["total_cpu_percent_avg"], resources["total_cpu_percent_max"],
+                    resources["system_cpu_percent_avg"], resources["system_cpu_percent_max"],
+                    resources["total_memory_bytes_max"] / 1024 / 1024)
+    for name, camera in sorted(cameras.items()):
+        average = camera["analysis_ms_avg"]
+        LOGGER.info("Desempenho da câmera %s: %.1f quadros/s, %.1f análises/s, análise média %s, "
+                    "quadros descartados na gravação %d",
+                    name, camera["frames_per_second"], camera["analyses_per_second"],
+                    f"{average:.0f} ms" if average is not None else "sem análises",
+                    camera.get("recording_frames_dropped", 0))
 
 
 def poll_display_control():
@@ -354,7 +454,7 @@ def reload_runtime(new_config):
     pilot_enabled = bool(camera_list) and visit_registry is not None and pilot_config.get("enabled", True)
     recording_root = Path(recording_config["output_dir"])
     if not recording_root.is_absolute():
-        recording_root = BASE_DIR / recording_root
+        recording_root = DATA_DIR / recording_root
     product_classes = tuple(pilot_config.get("product_classes", ["bottle", "cup", "laptop", "cell phone"]))
     telegram_config = pilot_config.get("telegram", {}) or {}
     new_pilot_signature = (
@@ -364,10 +464,17 @@ def reload_runtime(new_config):
         float(pilot_config.get("minimum_checkout_seconds", 15)),
         float(pilot_config.get("segment_seconds", 10)),
         float(pilot_config.get("retention_seconds", 900)),
-        bool(telegram_config.get("enabled", False)),
+        bool(telegram_config.get("enabled", False) or os.environ.get("VIGILAI_HUB_URL")),
         str(telegram_config.get("chat_id", "")),
         str(telegram_config.get("token_env", "VIGILAI_TELEGRAM_BOT_TOKEN")),
         int(pilot_config.get("evidence_clip_seconds", 30)),
+        str(telegram_config.get("reviewer_id", "")),
+        os.environ.get("VIGILAI_HUB_URL", ""),
+        os.environ.get("VIGILAI_HUB_INSTALLATION_ID", ""),
+        bool(telegram_config.get("notify_attention", False)),
+        str(telegram_config.get("quiet_hours_start", "")),
+        str(telegram_config.get("quiet_hours_end", "")),
+        float(pilot_config.get("exit_absence_seconds", 3)),
     )
     if new_pilot_signature != pilot_signature:
         for continuous in continuous_recorders.values():
@@ -382,23 +489,38 @@ def reload_runtime(new_config):
         notifier = None
         if new_pilot_signature[6]:
             try:
-                notifier = TelegramNotifier(
-                    new_pilot_signature[7], new_pilot_signature[8],
-                    outbox_path=BASE_DIR / "state" / "telegram-outbox.sqlite3",
-                    config_path=CONFIG_FILE,
-                )
+                if new_pilot_signature[11]:
+                    notifier = HubTelegramNotifier(
+                        outbox_path=DATA_DIR / "state" / "telegram-hub-outbox.sqlite3",
+                        config_path=CONFIG_FILE,
+                        store_name=str((new_config.get("store") or {}).get("name", "")).strip(),
+                        review_directory=recording_root / "cases",
+                    )
+                else:
+                    notifier = TelegramNotifier(
+                        new_pilot_signature[7], new_pilot_signature[8],
+                        outbox_path=DATA_DIR / "state" / "telegram-outbox.sqlite3",
+                        config_path=CONFIG_FILE,
+                        store_name=str((new_config.get("store") or {}).get("name", "")).strip(),
+                        reviewer_id=new_pilot_signature[10],
+                        review_directory=recording_root / "cases",
+                    )
             except ValueError as error:
                 LOGGER.error("Notificações Telegram desativadas: %s", error)
         if pilot_enabled:
             interaction_extractor = InteractionExtractor(product_classes=product_classes)
             visit_case_engine = VisitCaseEngine(minimum_checkout_seconds=new_pilot_signature[3])
-            exit_watcher = ExitWatcher()
+            exit_watcher = ExitWatcher(absence_seconds=new_pilot_signature[16])
         if pilot_enabled or notifier is not None:
             case_manager = CaseManager(
                 recording_root, review_fps=30.0, notifier=notifier,
                 clip_seconds=new_pilot_signature[9],
+                notify_attention=new_pilot_signature[13],
+                quiet_hours=parse_quiet_hours(new_pilot_signature[14], new_pilot_signature[15]),
             )
         pilot_signature = new_pilot_signature
+    if case_manager is not None and case_manager.notifier is not None:
+        case_manager.notifier.store_name = str((new_config.get("store") or {}).get("name", "")).strip()[:80]
     for name, camera in desired.items():
         if name not in captures:
             captures[name] = Capture(camera["source"], connection=connection_config,
@@ -462,6 +584,7 @@ reload_runtime(config)
 config_mtime = CONFIG_FILE.stat().st_mtime
 write_runtime_status(True)
 LOGGER.info("Núcleo iniciado: %d câmera(s) configurada(s)", len(captures))
+METRICS.record("core_started", version=program_version(), cameras=sorted(captures))
 
 try:
     while True:
@@ -469,6 +592,7 @@ try:
         poll_display_control()
         if time.monotonic() - last_heartbeat >= 1.0:
             poll_camera_health()
+            update_performance()
             write_runtime_status(True)
             last_heartbeat = time.monotonic()
         current_mtime = None
@@ -507,6 +631,7 @@ try:
                     last_connection_generations[name] = generation
                 packet_now = time.monotonic()
                 last_seen[name] = packet_now
+                PERFORMANCE.frame(name)
                 if name in continuous_recorders:
                     try:
                         continuous_recorders[name].append(frame, wall_now)
@@ -516,6 +641,7 @@ try:
                 newest_packet = packet_index == len(packets) - 1
                 try:
                     if newest_packet and packet_now - last_inference[name] >= inference_interval:
+                        analysis_started = time.perf_counter()
                         last_people[name] = detector.detect(frame, camera_id=name)
                         last_associations[name] = (
                             visit_registry.observe(name, last_people[name], frame, observed_at=wall_now)
@@ -539,6 +665,7 @@ try:
                                 if association is not None:
                                     event["visit_id"] = association.visit_id
                                     event["association_status"] = association.status
+                        PERFORMANCE.analysis(name, time.perf_counter() - analysis_started)
                         last_inference[name] = packet_now
                     annotated = renderer.draw(frame, last_people[name], last_associations[name])
                     draw_zones(annotated, engines[name].zones)
@@ -593,7 +720,7 @@ try:
 
         if now - last_case_maintenance >= 3600:
             try:
-                output_dir = case_directory(config, BASE_DIR).parent
+                output_dir = case_directory(config, DATA_DIR).parent
                 output_dir.mkdir(parents=True, exist_ok=True)
                 disk = shutil.disk_usage(output_dir)
                 if disk.total and disk.free / disk.total < 0.15:
@@ -601,9 +728,13 @@ try:
                                    100 * disk.free / disk.total, disk.free)
                 if case_manager is not None:
                     cleanup_deleted_cases(case_manager.directory)
+                    queues = (DATA_DIR / "state" / "telegram-outbox.sqlite3",
+                              DATA_DIR / "state" / "telegram-hub-outbox.sqlite3")
                     expired = prune_cases(case_manager.directory,
-                                          outbox_path=BASE_DIR / "state" / "telegram-outbox.sqlite3",
+                                          outbox_path=queues,
                                           retention_days=(config.get("pilot") or {}).get("case_retention_days"))
+                    for queue_path in queues:
+                        prune_cancelled_deliveries(queue_path)
                     if expired:
                         LOGGER.info("Retenção de ocorrências: %d caso(s) expirado(s)", len(expired))
                 generic_expired = prune_generic_incidents(
@@ -670,4 +801,5 @@ finally:
         cv2.destroyAllWindows()
     except cv2.error:
         LOGGER.exception("Falha ao fechar as janelas do OpenCV")
+    METRICS.record("core_stopped")
     LOGGER.info("Núcleo finalizado")

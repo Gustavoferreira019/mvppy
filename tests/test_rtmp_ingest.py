@@ -57,9 +57,9 @@ class RtmpIngestConfigTests(unittest.TestCase):
         thread.start()
         fields = {
             "action": "save", "source_type": "rtmp_push", "rtmp_key": key,
-            "source": read_url(key), "camera_name": "Caixa",
+            "source": read_url(key), "camera_name": "Totem",
             "detection_classes": json.dumps(["person"]),
-            "zones_json": json.dumps([{"id": "main", "name": "Caixa", "type": "checkout",
+            "zones_json": json.dumps([{"id": "main", "name": "Totem", "type": "checkout",
                                        "coordinates": [0, 0, 1, 1]}]),
             "before": "10", "after": "5",
         }

@@ -2,6 +2,9 @@
 
 **Base analisada:** Alpha 0.3.2 · **Situação:** documento para validação, não especificação aprovada.
 
+**Nota de leitura:** os nomes visíveis foram atualizados de “Caixa” para “Totem” após a Alpha 0.3.2. Este documento continua descrevendo aquela base; para o recorte atual do piloto, consulte [Escopo do primeiro piloto](ESCOPO-PILOTO.md) e o README de desenvolvimento.
+As regras visuais atuais da Seção 4 da proposta v0.4 e as regras em espera por dados de venda estão em [Seção 4 — autoatendimento](SECAO-4-AUTOATENDIMENTO.md).
+
 Este documento descreve o produto que estamos construindo, o comportamento que o software **já implementa** e as decisões que ainda precisam ser fechadas. Uma hipótese gerada pelo sistema é uma **possível ocorrência para revisão humana**. Ela não é prova de furto, pagamento ou intenção de uma pessoa.
 
 **Legenda:** **Atual** = existe no código da Alpha 0.3.2; **A validar** = existe, mas não foi comprovado em uma loja real; **Proposto** = discutido para o produto, ainda não implementado.
@@ -10,9 +13,9 @@ Este documento descreve o produto que estamos construindo, o comportamento que o
 
 O VIGIL.AI pretende reduzir o tempo que um responsável leva para encontrar e revisar **situações potencialmente relacionadas à retirada não paga de produtos** em um comércio. O cliente configura as câmeras e as áreas observadas; o sistema reúne indícios visuais, abre um caso quando uma regra é satisfeita, guarda um vídeo curto e oferece revisão humana. **Atual, a validar.**
 
-O resultado entregue hoje é um **caso suspeito** com fatos registrados, não uma decisão automática de que alguém furtou. O sistema não recebe transações do caixa/PDV e não verifica pagamento. O tempo observado na área Caixa é apenas um indício. **Atual.**
+O resultado entregue hoje é um **caso suspeito** com fatos registrados, não uma decisão automática de que alguém furtou. O sistema não recebe transações do totem/PDV e não verifica pagamento. O tempo observado na área Totem é apenas um indício. **Atual.**
 
-O foco do primeiro piloto é uma loja com câmeras cobrindo produtos, caixa e saída. Casas, condomínios e outros usos podem aproveitar os eventos genéricos por área, mas **as regras de possível ocorrência descritas abaixo foram pensadas para comércio**. **Proposto como recorte do piloto.**
+O foco do primeiro piloto é uma loja com câmeras cobrindo produtos, totem e saída. Casas, condomínios e outros usos podem aproveitar os eventos genéricos por área, mas **as regras de possível ocorrência descritas abaixo foram pensadas para comércio**. **Proposto como recorte do piloto.**
 
 ```mermaid
 flowchart LR
@@ -63,12 +66,12 @@ Uma área é um **retângulo** sobre a imagem, com nome, tipo e coordenadas rela
 | **Área de interesse** | Marca uma região geral e produz eventos comuns quando classes selecionadas entram nela. Não alimenta diretamente a regra de possível ocorrência. |
 | **Entrada** | Registra passagem e ajuda a contextualizar o percurso. Não é requisito técnico para abrir um caso. |
 | **Produtos** | Marca prateleiras/expositores onde objetos genéricos podem iniciar uma hipótese de retirada. |
-| **Caixa** | Marca onde se observa a presença da pessoa com um item associado; o tempo ali **não confirma pagamento**. |
+| **Totem** | Marca onde se observa a presença da pessoa com um item associado; o tempo ali **não confirma pagamento**. |
 | **Saída** | Marca a passagem usada para verificar se a pessoa deixou o campo de visão e abrir um caso quando houver indícios com item associado. |
 
-Para o piloto, recomendamos cobrir **Produtos, Caixa e Saída**, mesmo que estejam em câmeras diferentes; a **Entrada** é útil para contexto. O código não exige que todos esses tipos existam antes de permitir salvar: por exemplo, sem área Caixa ele pode tratar o caixa como “não observado”. É preciso decidir se o configurador deverá impedir um piloto comercial com áreas essenciais ausentes. **Atual / decisão pendente.**
+Para o piloto, recomendamos cobrir **Produtos, Totem e Saída**, mesmo que estejam em câmeras diferentes; a **Entrada** é útil para contexto. O código não exige que todos esses tipos existam antes de permitir salvar: por exemplo, sem área Totem ele pode tratar o totem como “não observado”. É preciso decidir se o configurador deverá impedir um piloto comercial com áreas essenciais ausentes. **Atual / decisão pendente.**
 
-Exemplo de uma câmera com áreas da esquerda para a direita: **Entrada | Produtos | Caixa | Saída**. A passagem por cada retângulo gera um evento de área; só a combinação de hipóteses de item e saída pode gerar um **caso de possível ocorrência**. Uma câmera também pode ter várias áreas Produtos ou vários caixas e saídas. **Atual.**
+Exemplo de uma câmera com áreas da esquerda para a direita: **Entrada | Produtos | Totem | Saída**. A passagem por cada retângulo gera um evento de área; só a combinação de hipóteses de item e saída pode gerar um **caso de possível ocorrência**. Uma câmera também pode ter várias áreas Produtos ou vários caixas e saídas. **Atual.**
 
 ## 4. Detecções e eventos comuns
 
@@ -86,7 +89,7 @@ Esses eventos comuns podem produzir `original.mp4`, `analise.mp4` (com caixas e 
 
 Cada câmera acompanha pessoas com IDs locais. O VIGIL.AI tenta relacionar rastros de câmeras distintas por **aparência visual e tempo**, criando um ID temporário de visita. Pessoas que aparecem simultaneamente não devem ser fundidas como uma só. Quando a associação é fraca ou ambígua, o caso pode ser marcado como incerto; o ID **não identifica civilmente ninguém**. **Atual, a validar em campo.**
 
-Não há mapa explícito da loja ou ordem fixa “Entrada → Produtos → Caixa → Saída” que o operador configure hoje. A associação entre câmeras pode falhar com roupas parecidas, pouca luz, oclusões, ângulos diferentes ou intervalo longo entre imagens. **Atual.**
+Não há mapa explícito da loja ou ordem fixa “Entrada → Produtos → Totem → Saída” que o operador configure hoje. A associação entre câmeras pode falhar com roupas parecidas, pouca luz, oclusões, ângulos diferentes ou intervalo longo entre imagens. **Atual.**
 
 O vínculo do **mesmo produto físico** entre câmeras também não é garantido. O motor relaciona episódios de item à visita temporária da pessoa, mas a detecção e o rastreamento visual do objeto ocorrem em cada câmera. Uma hipótese de transferência ou devolução registrada em outra câmera depende de associação correta de pessoas e fatos; ela pode não ser registrada ou pode estar errada. **Limite atual, a validar em campo.**
 
@@ -113,12 +116,12 @@ Nesse momento, para cada item ainda associado à pessoa, o motor usa as seguinte
 | Situação observada | Resultado atual |
 | --- | --- |
 | Nenhum item foi associado à pessoa, ou o item foi marcado como devolvido/deixado para trás | **Não abre caso** por esse item. |
-| Item associado e nenhuma presença da pessoa no Caixa foi observada | **Abre caso** para revisão: `caixa_nao_observado`. |
-| Item associado e tempo observado no Caixa **menor que 15 segundos** por padrão | **Abre caso** para revisão: `tempo_no_caixa_curto`. |
-| Item associado e hipótese de ocultação, mesmo com tempo maior no Caixa | **Abre caso** para revisão: `possivel_ocultacao`. |
-| Item associado, Caixa observado por pelo menos o tempo mínimo, sem hipótese de ocultação | **Não abre caso** com a regra atual, mesmo sem confirmação de pagamento. |
+| Item associado e nenhuma presença da pessoa no Totem foi observada | **Abre caso** para revisão: `caixa_nao_observado`. |
+| Item associado e tempo observado no Totem **menor que 15 segundos** por padrão | **Abre caso** para revisão: `tempo_no_caixa_curto`. |
+| Item associado e hipótese de ocultação, mesmo com tempo maior no Totem | **Abre caso** para revisão: `possivel_ocultacao`. |
+| Item associado, Totem observado por pelo menos o tempo mínimo, sem hipótese de ocultação | **Não abre caso** com a regra atual, mesmo sem confirmação de pagamento. |
 
-O tempo de Caixa é contado para **cada item** durante amostras contínuas da pessoa naquela área. Se ela sai, a contagem pausa; se volta, pode continuar. Um novo item pego no Caixa inicia seu **próprio** tempo, sem apagar o histórico dos itens anteriores. O padrão de **15 segundos** está no YAML; não há um controle específico desse limite no configurador. O limite deve ser calibrado em testes reais. **Atual / decisão pendente.**
+O tempo de Totem é contado para **cada item** durante amostras contínuas da pessoa naquela área. Se ela sai, a contagem pausa; se volta, pode continuar. Um novo item pego no Totem inicia seu **próprio** tempo, sem apagar o histórico dos itens anteriores. O padrão de **15 segundos** está no YAML; não há um controle específico desse limite no configurador. O limite deve ser calibrado em testes reais. **Atual / decisão pendente.**
 
 Se vários itens suspeitos pertencem à mesma pessoa na saída, o motor produz **um caso** com esses itens e suas razões. Transferências registradas acrescentam participantes ao histórico; a saída considerada é a da pessoa que ficou associada ao item. Pessoas sem item suspeito não entram automaticamente nesse caso. A possibilidade de **outra pessoa pagar** pelo item não pode ser confirmada sem dados de pagamento ou evidência visual suficientemente clara. **Atual / limite atual.**
 
@@ -167,12 +170,12 @@ Os resultados abaixo descrevem o **comportamento esperado se as detecções e as
 | Pessoa entra, olha produtos e sai sem item detectado/associado. | Evento comum de área, conforme classes selecionadas; **sem caso de possível ocorrência**. |
 | Pessoa pega item detectável, devolve ao local de origem e sai. | Hipótese de devolução; **sem caso por esse item**. |
 | Pessoa pega item detectável, deixa-o visível em outro lugar e sai. | Item deixado para trás; **sem caso por esse item**. |
-| Pessoa leva item detectável diretamente à saída sem Caixa observado. | **Caso para revisão**, desde que a saída seja observada e o vínculo item–pessoa permaneça. |
-| Pessoa leva item detectável ao Caixa por menos de 15 s e sai com ele. | **Caso para revisão** por tempo observado curto; não significa pagamento negado. |
-| Pessoa leva item ao Caixa por 20 s e sai, sem indício de ocultação. | **Sem caso pela regra atual**; pagamento continua desconhecido. |
-| Pessoa A pega item, passa para B, e B sai sem Caixa observado. | Caso relacionado a B na saída, com A e B nos participantes, **se a transferência for reconhecida**. |
-| Pessoa pega outro item no próprio Caixa e sai logo depois. | O item novo tem tempo próprio de Caixa; pode gerar **um caso** mesmo que o item anterior tenha tempo suficiente. |
-| Pessoa perde um item de vista perto de mochila, fica tempo suficiente no Caixa e sai. | **Caso para revisão** se a possível ocultação for registrada. |
+| Pessoa leva item detectável diretamente à saída sem Totem observado. | **Caso para revisão**, desde que a saída seja observada e o vínculo item–pessoa permaneça. |
+| Pessoa leva item detectável ao Totem por menos de 15 s e sai com ele. | **Caso para revisão** por tempo observado curto; não significa pagamento negado. |
+| Pessoa leva item ao Totem por 20 s e sai, sem indício de ocultação. | **Sem caso pela regra atual**; pagamento continua desconhecido. |
+| Pessoa A pega item, passa para B, e B sai sem Totem observado. | Caso relacionado a B na saída, com A e B nos participantes, **se a transferência for reconhecida**. |
+| Pessoa pega outro item no próprio Totem e sai logo depois. | O item novo tem tempo próprio de Totem; pode gerar **um caso** mesmo que o item anterior tenha tempo suficiente. |
+| Pessoa perde um item de vista perto de mochila, fica tempo suficiente no Totem e sai. | **Caso para revisão** se a possível ocultação for registrada. |
 | Câmera da Saída cai enquanto uma pessoa desaparece da imagem. | **Não concluir saída** apenas pela perda da imagem. |
 | Cliente pega produto pequeno não reconhecido pelo modelo e sai. | Pode haver **nenhum caso**; é uma limitação crítica para medir no piloto. |
 
@@ -182,10 +185,10 @@ Marquem uma opção por questão e registrem comentários. Essas escolhas **não
 
 1. **Promessa do piloto:** [ ] encontrar *possíveis ocorrências* para revisão humana; [ ] outro objetivo: ________.
 2. **Loja e câmeras:** qual comércio, quantas fontes e quais modelos reais serão usados? ________.
-3. **Cobertura mínima antes de ativar casos:** [ ] exigir Produtos + Caixa + Saída; [ ] permitir casos sem Caixa; [ ] outra regra: ________.
+3. **Cobertura mínima antes de ativar casos:** [ ] exigir Produtos + Totem + Saída; [ ] permitir casos sem Totem; [ ] outra regra: ________.
 4. **Produtos prioritários:** quais mercadorias a primeira loja precisa detectar? O modelo genérico atual as reconhece de fato? ________.
-5. **Caixa:** manter 15 segundos como hipótese inicial? [ ] sim; [ ] ajustar para ________. A permanência no Caixa sem transação pode deixar um furto passar despercebido; qual política desejada? ________.
-6. **Múltiplas pessoas e câmeras:** em associação incerta, [ ] criar caso marcado como incerto para revisão; [ ] não alertar; [ ] outra política: ________.
+5. **Totem:** manter 15 segundos como hipótese inicial? [ ] sim; [ ] ajustar para ________. A permanência no Totem sem transação pode deixar um furto passar despercebido; qual política desejada? ________.
+6. **Múltiplas pessoas e câmeras:** em associação incerta, [x] criar caso marcado como incerto para revisão; [x] não alertar; [ ] outra política: ________. *Decidido em 07/12/2026:* o caso fica no máximo em **Atenção**, no painel com clipe e sem aviso no Telegram por padrão (o envio de Atenção pode ser ativado). Ver `SECAO-4-AUTOATENDIMENTO.md`.
 7. **Evidência:** o clipe de 30 segundos em torno da saída é suficiente para revisão? [ ] sim; [ ] aumentar/reduzir para ________; [ ] guardar contexto adicional só para alguns casos.
 8. **Telegram:** [ ] manter pré-alerta + arquivo e revisão no painel; [ ] implementar botões de classificação; [ ] outro fluxo: ________.
 9. **Falso alarme e histórico:** quem pode classificar, corrigir uma classificação e consultar vídeos? ________.

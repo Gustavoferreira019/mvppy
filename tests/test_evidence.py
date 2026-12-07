@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime
 from unittest.mock import Mock
 from pathlib import Path
 from uuid import uuid4
@@ -8,7 +9,7 @@ import cv2
 import numpy as np
 
 from recording.continuous import ContinuousRecorder, render_case_video, safe_name
-from recording.cases import CaseManager, select_evidence_windows
+from recording.cases import CaseManager, parse_quiet_hours, select_evidence_windows
 
 
 class EvidenceTests(unittest.TestCase):
@@ -28,9 +29,42 @@ class EvidenceTests(unittest.TestCase):
                 path.rmdir()
         self.root.rmdir()
 
+    def test_attention_stays_local_by_default_and_silence_freezes_notification_intent(self):
+        notifier = Mock()
+        case = {"case_id": "C-AAAAAAAAAAAA", "participants": ["P1"],
+                "started_at": 100.0, "ended_at": 100.8, "severity": "attention",
+                "items": [], "facts": [], "status": "possible_incident"}
+        manager = CaseManager(self.root, notifier=notifier)
+        try:
+            manager.queue(case)
+            notifier.alert.assert_not_called()
+            metadata = json.loads((manager.directory / safe_name(case["case_id"]) / "caso.json").read_text())
+            self.assertFalse(metadata["notification_intent"])
+        finally:
+            manager.close()
+        notifier.reset_mock()
+        manager = CaseManager(self.root, notifier=notifier, notify_attention=True)
+        try:
+            manager.queue({**case, "case_id": "C-BBBBBBBBBBBB"})
+            notifier.alert.assert_called_once()
+        finally:
+            manager.close()
+        notifier.reset_mock()
+        moment = datetime(2026, 1, 1, 23, 30).timestamp()
+        manager = CaseManager(self.root / "quiet", notifier=notifier,
+                              quiet_hours=parse_quiet_hours("22:00", "06:00"))
+        try:
+            manager.queue({**case, "case_id": "C-CCCCCCCCCCCC", "severity": "review",
+                           "ended_at": moment})
+            notifier.alert.assert_not_called()
+        finally:
+            manager.close()
+        with self.assertRaises(ValueError):
+            parse_quiet_hours("22:00", "")
+
     def test_two_cameras_produce_one_review_video_with_originals(self):
         entry = ContinuousRecorder(self.root, "Entrada", fps=5, segment_seconds=0.6)
-        checkout = ContinuousRecorder(self.root, "Caixa", fps=5, segment_seconds=0.6)
+        checkout = ContinuousRecorder(self.root, "Totem", fps=5, segment_seconds=0.6)
         red = np.full((36, 64, 3), (0, 0, 255), dtype=np.uint8)
         green = np.full((36, 64, 3), (0, 255, 0), dtype=np.uint8)
         for index in range(8):
@@ -42,7 +76,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(all(Path(segment["video_path"]).is_file() for segment in first + second))
         output = render_case_video(
             self.root / "case" / "evidence.mp4", 100, 101.5,
-            {"Entrada": first, "Caixa": second}, fps=5, tile_size=(64, 36),
+            {"Entrada": first, "Totem": second}, fps=5, tile_size=(64, 36),
         )
         self.assertTrue(output.is_file())
         capture = cv2.VideoCapture(str(output))
@@ -58,11 +92,13 @@ class EvidenceTests(unittest.TestCase):
         frame = np.full((36, 64, 3), (10, 40, 90), dtype=np.uint8)
         for index in range(5):
             recorder.append(frame, 100.0 + index * 0.21)
-        manager = CaseManager(self.root, review_fps=2)
+        notifier = Mock()
+        manager = CaseManager(self.root, review_fps=2, notifier=notifier)
         case = {
             "case_id": "C-123456789ABC", "participants": ["P1"],
             "started_at": 100.0, "ended_at": 100.8,
-            "items": [], "facts": [], "status": "possible_incident",
+            "items": [], "facts": [{"type": "pickup", "camera_id": "Entrada", "occurred_at": 100.21}],
+            "status": "possible_incident", "severity": "attention",
         }
         folder = manager.save(case, {}, {"Entrada": recorder})
         manager.close()
@@ -71,7 +107,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(100.0, metadata["evidence_windows"][0]["start_at"])
         self.assertTrue(metadata["evidence_windows"][0]["truncated_before"])
         self.assertTrue((folder / "evidencia.mp4").is_file())
+        self.assertEqual("retirada.jpg", metadata["pickup_photo"])
+        self.assertIsNotNone(cv2.imread(str(folder / "retirada.jpg")))
         self.assertTrue(any((folder / "originais").rglob("*.mp4")))
+        notifier.alert.assert_not_called()
+        notifier.evidence.assert_not_called()
         recorder.close()
 
     def test_interrupted_render_is_rebuilt_from_preserved_originals(self):

@@ -19,7 +19,8 @@ class TelegramPairingTests(unittest.TestCase):
                     {"message": {"date": time.time(), "text": f"/vincular {pairing.code}",
                                  "chat": {"type": "private", "id": 1}}},
                     {"message": {"date": time.time(), "text": f"/vincular@vigil_teste_bot {pairing.code}",
-                                 "chat": {"type": "supergroup", "id": -100123, "title": "Loja A"}}},
+                                 "chat": {"type": "supergroup", "id": -100123, "title": "Loja A"},
+                                 "from": {"id": 456, "first_name": "Responsável"}}},
                 ]}
             return response
 
@@ -27,7 +28,8 @@ class TelegramPairingTests(unittest.TestCase):
         pairing = TelegramPairing()
         started = pairing.start()
         self.assertEqual("vigil_teste_bot", started["bot_username"])
-        self.assertEqual({"chat_id": "-100123", "title": "Loja A"}, pairing.check())
+        self.assertEqual({"chat_id": "-100123", "title": "Loja A",
+                          "reviewer_id": "456", "reviewer_name": "Responsável"}, pairing.check())
         with self.assertRaises(TelegramPairingError):
             pairing.check()
 

@@ -106,11 +106,13 @@ class VisitCaseEngine:
         for item in held:
             reasons = []
             if not item.checkout_seen:
-                reasons.append("caixa_nao_observado")
+                reasons.append("totem_nao_observado")
             elif item.checkout_seconds < self.minimum_checkout_seconds:
-                reasons.append("tempo_no_caixa_curto")
+                reasons.append("tempo_no_totem_curto")
             if item.possible_concealment:
                 reasons.append("possivel_ocultacao")
+            if item.identity_uncertain or fact.get("association_status") == "uncertain":
+                reasons.append("associacao_incerta")
             item.status = "exited"
             item.facts.append(fact)
             if reasons:
@@ -133,10 +135,18 @@ class VisitCaseEngine:
                 "reasons": reasons,
             })
         all_facts.sort(key=lambda entry: float(entry["occurred_at"]))
+        review_reasons = {"totem_nao_observado", "possivel_ocultacao"}
+        # An uncertain person-item association caps the item at Atenção: the
+        # usual cause is a group where one person pays for everyone, and a
+        # Revisar alert could point the owner at the wrong person.
+        severity = "review" if any(review_reasons.intersection(reasons)
+                                   and "associacao_incerta" not in reasons
+                                   for _item, reasons in suspicious) else "attention"
         return {
             "case_id": f"C-{uuid4().hex[:12].upper()}",
             "status": "possible_incident",
             "review_required": True,
+            "severity": severity,
             "description": "Possível ocorrência para revisão; as imagens não comprovam pagamento ou furto.",
             "visit_id": visit_id,
             "participants": sorted(actors),

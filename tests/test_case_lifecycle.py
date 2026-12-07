@@ -6,13 +6,16 @@ import json
 from pathlib import Path
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
 from uuid import uuid4
 
 from integrations.outbox import NotificationOutbox, case_has_pending_delivery
+from integrations.telegram import DeliveryError, TelegramNotifier
 from recording.cases import CaseManager
 from recording.review import (DAY, case_path, delete_case, export_case, list_cases,
-                              preserve_case, prune_cases, prune_generic_incidents, review_case)
+                              preserve_case, prune_cases, prune_generic_incidents, read_available_case, review_case)
+from recording.retention import MIGRATION_MARKER, POLICY_VERSION
 
 
 class CaseLifecycleTests(unittest.TestCase):
@@ -126,3 +129,58 @@ class CaseLifecycleTests(unittest.TestCase):
         self.assertEqual(1, prune_generic_incidents(self.root, now=time.time()))
         self.assertFalse(incident.exists())
         self.assertFalse((area / f"{incident_id}.json").exists())
+
+    def test_new_expired_case_cannot_be_exported_or_sent_and_both_queues_are_cancelled(self):
+        path = self.make_case(age_days=31)
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        metadata["retention_version"] = POLICY_VERSION
+        path.write_text(json.dumps(metadata), encoding="utf-8")
+        (path.parent / "retirada.jpg").write_bytes(b"photo")
+        queues = (self.outbox_path, self.root / "shared.sqlite3")
+        for queue_path in queues:
+            queue = NotificationOutbox(queue_path)
+            queue.enqueue(self.case_id, "evidence", {"chat_id": "123"}, path.with_name("evidencia.mp4"))
+            queue.close()
+        with self.assertRaises(FileNotFoundError):
+            export_case(self.directory, self.case_id, io.BytesIO())
+        with self.assertRaises(FileNotFoundError):
+            preserve_case(self.directory, self.case_id, True)
+        with patch.dict("os.environ", {"VIGILAI_TELEGRAM_BOT_TOKEN": "test"}), \
+                patch("integrations.telegram.requests.post") as post:
+            notifier = TelegramNotifier("123", review_directory=self.directory, outbox_path=queues[0])
+            try:
+                with self.assertRaises(DeliveryError):
+                    notifier._require_live_case(self.case_id)
+            finally:
+                notifier.close()
+            post.assert_not_called()
+        self.assertEqual([self.case_id], prune_cases(self.directory, outbox_path=queues))
+        self.assertFalse(path.parent.exists())
+        for queue_path in queues:
+            self.assertFalse(case_has_pending_delivery(queue_path, self.case_id))
+
+    def test_current_preservation_and_false_alarm_deadlines(self):
+        path = self.make_case(age_days=28)
+        case = json.loads(path.read_text(encoding="utf-8"))
+        case["retention_version"] = POLICY_VERSION
+        path.write_text(json.dumps(case), encoding="utf-8")
+        review_case(self.directory, self.case_id, "false_alarm", "")
+        _, deadline = read_available_case(self.directory, self.case_id)
+        self.assertEqual(case["ended_at"] + 30 * DAY, deadline)
+        preserve_case(self.directory, self.case_id, True)
+        _, deadline = read_available_case(self.directory, self.case_id)
+        self.assertEqual(case["ended_at"] + 90 * DAY, deadline)
+        self.assertEqual([self.case_id], prune_cases(self.directory, now=deadline))
+
+    def test_incidents_keep_legacy_window_until_migration(self):
+        for number, tagged in enumerate((False, True)):
+            incident_id = f"event_20260101_120000_{number:06}"
+            folder = self.root / "Entrada" / "incidents" / incident_id
+            folder.mkdir(parents=True)
+            metadata = {"incident_id": incident_id, "video_ended_at": time.time() - 8 * DAY}
+            if tagged:
+                metadata["retention_version"] = POLICY_VERSION
+            (folder / "evento.json").write_text(json.dumps(metadata), encoding="utf-8")
+        self.assertEqual(1, prune_generic_incidents(self.root))
+        (self.root / MIGRATION_MARKER).touch()
+        self.assertEqual(1, prune_generic_incidents(self.root))

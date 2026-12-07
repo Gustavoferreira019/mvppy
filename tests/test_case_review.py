@@ -45,6 +45,18 @@ class CaseReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review_case(self.directory, self.case_id, "confirmed_crime", "")
 
+    def test_telegram_decision_is_single_and_panel_correction_keeps_history(self):
+        first = review_case(self.directory, self.case_id, "not_paid", "",
+                            source="telegram", actor_id="456", allow_change=False)
+        ignored = review_case(self.directory, self.case_id, "paid", "",
+                              source="telegram", actor_id="456", allow_change=False)
+        self.assertEqual(first, ignored)
+        corrected = review_case(self.directory, self.case_id, "paid", "Venda conferida")
+        self.assertEqual("paid", corrected["decision"])
+        self.assertEqual(["not_paid", "paid"], [entry["decision"] for entry in corrected["history"]])
+        self.assertEqual("456", corrected["history"][0]["actor_id"])
+        self.assertEqual("panel", corrected["history"][1]["source"])
+
     def test_directory_tracks_configured_recording_root(self):
         self.assertEqual(
             case_directory({"recording": {"output_dir": "events/clips"}}, self.root),

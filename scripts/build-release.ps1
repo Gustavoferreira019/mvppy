@@ -1,16 +1,29 @@
 $ErrorActionPreference = 'Stop'
 
+# Uso: .\scripts\build-release.ps1 --name alpha-0.4.0 [--skip-tests] [--verbose]
+# No GitHub Actions, chame direto: python scripts/build_release.py --name <versão>
 $name = $null
-if ($args.Count -eq 2 -and ($args[0] -eq '--name' -or $args[0] -eq '-Name')) {
-    $name = $args[1]
+$options = @()
+for ($i = 0; $i -lt $args.Count; $i++) {
+    if ($args[$i] -eq '--name' -or $args[$i] -eq '-Name') {
+        if ($i + 1 -ge $args.Count) { break }
+        $name = $args[$i + 1]
+        $i++
+    }
+    elseif ($args[$i] -in @('--skip-tests', '--verbose')) {
+        $options += $args[$i]
+    }
+    else {
+        throw "Opção desconhecida: $($args[$i])"
+    }
 }
-else {
-    throw 'O parâmetro --name é obrigatório. Uso: .\scripts\build-release.ps1 --name alpha-0.3.2'
+if (-not $name) {
+    throw 'O parâmetro --name é obrigatório. Uso: .\scripts\build-release.ps1 --name alpha-0.4.0 [--skip-tests] [--verbose]'
 }
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $python = Join-Path $root 'venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python)) { throw "Ambiente virtual não encontrado em $python." }
 
-& $python (Join-Path $PSScriptRoot 'build_release.py') --name $name
+& $python (Join-Path $PSScriptRoot 'build_release.py') --name $name @options
 if ($LASTEXITCODE -ne 0) { throw "A criação da build falhou (código $LASTEXITCODE)." }

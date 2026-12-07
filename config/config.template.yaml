@@ -1,3 +1,5 @@
+store:
+  name: ''
 capture:
   source: null
   cameras: []
@@ -23,6 +25,7 @@ pilot:
   camera_offline_alert_seconds: 30
   product_classes: [bottle, cup, laptop, cell phone]
   minimum_checkout_seconds: 15
+  exit_absence_seconds: 3
   segment_seconds: 10
   retention_seconds: 900
   evidence_clip_seconds: 30
@@ -34,6 +37,11 @@ pilot:
     enabled: false
     chat_id: ''
     chat_title: ''
+    reviewer_id: ''
+    reviewer_name: ''
+    notify_attention: false
+    quiet_hours_start: ''
+    quiet_hours_end: ''
     token_env: VIGILAI_TELEGRAM_BOT_TOKEN
 performance:
   inference_fps: 5

@@ -156,6 +156,40 @@ class ContinuousRecorder:
                 copied.append(preserved)
             return copied
 
+    def capture_still(self, timestamp, destination):
+        """Save the frame nearest the observed event while it is still in the buffer."""
+        with self.lock:
+            self._finish_segment()
+            candidates = [segment for segment in self.segments
+                          if segment["timestamps"][0] - 0.5 <= timestamp <= segment["timestamps"][-1] + 0.5]
+            if not candidates:
+                return False
+            _, nearest, segment = min(
+                ((abs(stamp - timestamp), stamp, candidate)
+                 for candidate in candidates for stamp in candidate["timestamps"]),
+                key=lambda entry: entry[0],
+            )
+            if abs(nearest - timestamp) > 0.5:
+                return False
+            cursor = SegmentCursor([segment])
+            try:
+                frame = cursor.frame_at(nearest)
+                if frame is None:
+                    return False
+                frame = fit_without_upscaling(frame, 1280, 720)
+                temporary = Path(destination).with_suffix(".partial.jpg")
+                try:
+                    if not cv2.imwrite(str(temporary), frame, [cv2.IMWRITE_JPEG_QUALITY, 85]):
+                        return False
+                    temporary.replace(destination)
+                    return True
+                except cv2.error:
+                    return False
+                finally:
+                    temporary.unlink(missing_ok=True)
+            finally:
+                cursor.close()
+
     def close(self):
         with self.lock:
             self._finish_segment()

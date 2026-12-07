@@ -9,6 +9,7 @@ from datetime import datetime
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -24,19 +25,27 @@ from config import load_config as load_yaml_config
 from capture.source import SourceFailure, is_network_source, open_source, probe_source as safe_probe_source, safe_release
 from capture.redaction import install_log_redaction, redact_text
 from recording.review import (case_directory, case_expiry_at, case_path, delete_case, export_case,
-                              list_cases, preserve_case, review_case)
+                              list_cases, preserve_case, read_available_case, review_case)
+from recording.cases import parse_quiet_hours
+from recording.retention import uses_current_policy
 from integrations.rtmp_ingest import RtmpIngestManager, read_url, suggested_lan_ip, valid_key
 from integrations.telegram_pairing import TelegramPairing, TelegramPairingError, TOKEN_ENV
+from integrations.telegram_hub_client import HubClient
+from integrations.telegram import DeliveryError
 from observability.logging_setup import configure_logging
+from runtime_paths import load_environment_file, resolve_data_dir
 
+# APP_ROOT serve os arquivos do programa em desenvolvimento (ui/, MediaMTX);
+# ROOT é a pasta de dados: configuração, gravações, filas e logs.
+APP_ROOT = Path(__file__).resolve().parent
 if getattr(sys, "frozen", False):
     EXECUTABLE_DIR = Path(sys.executable).resolve().parent
-    # No pacote Alpha o configurador fica em configurator/, enquanto os
-    # arquivos persistentes ficam compartilhados em core/.
-    packaged_core = EXECUTABLE_DIR.parent / "core"
-    ROOT = packaged_core if (packaged_core / "config").is_dir() else EXECUTABLE_DIR
+    # Na versão instalada, data-dir.txt (na pasta do programa) aponta para a
+    # pasta de dados fora de Arquivos de Programas, compartilhada com o núcleo.
+    ROOT = resolve_data_dir(EXECUTABLE_DIR, install_root=EXECUTABLE_DIR.parent)
 else:
-    ROOT = Path(__file__).resolve().parent
+    ROOT = resolve_data_dir(APP_ROOT)
+load_environment_file(ROOT)
 configure_logging(ROOT, "configurator", persist=getattr(sys, "frozen", False))
 CONFIG_PATH = ROOT / "config" / "config.yaml"
 RUNTIME_STATUS_PATH = ROOT / "runtime_status.json"
@@ -65,12 +74,12 @@ def saved_rtmp_keys():
     }
 
 
-RTMP_BINARY = (EXECUTABLE_DIR / "mediamtx.exe") if getattr(sys, "frozen", False) else (ROOT / "state" / "mediamtx" / "mediamtx.exe")
+RTMP_BINARY = (EXECUTABLE_DIR / "mediamtx.exe") if getattr(sys, "frozen", False) else (APP_ROOT / "state" / "mediamtx" / "mediamtx.exe")
 RTMP_MANAGER = RtmpIngestManager(ROOT, RTMP_BINARY, saved_rtmp_keys)
-RTMP_UI_SCRIPT = Path(getattr(sys, "_MEIPASS", ROOT)) / "ui" / "rtmp_setup.js"
-FAVICON_PATH = Path(getattr(sys, "_MEIPASS", ROOT)) / "ui" / "favicon.svg"
-CONFIGURATOR_UI_CSS = Path(getattr(sys, "_MEIPASS", ROOT)) / "ui" / "configurator_ui.css"
-CONFIGURATOR_UI_SCRIPT = Path(getattr(sys, "_MEIPASS", ROOT)) / "ui" / "configurator_ui.js"
+RTMP_UI_SCRIPT = Path(getattr(sys, "_MEIPASS", APP_ROOT)) / "ui" / "rtmp_setup.js"
+FAVICON_PATH = Path(getattr(sys, "_MEIPASS", APP_ROOT)) / "ui" / "favicon.svg"
+CONFIGURATOR_UI_CSS = Path(getattr(sys, "_MEIPASS", APP_ROOT)) / "ui" / "configurator_ui.css"
+CONFIGURATOR_UI_SCRIPT = Path(getattr(sys, "_MEIPASS", APP_ROOT)) / "ui" / "configurator_ui.js"
 TELEGRAM_PAIRING = TelegramPairing()
 
 
@@ -144,6 +153,13 @@ def valid_rtmp_url(source):
 class SetupHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         route = urlsplit(self.path).path
+        if route == "/telegram/hub-status":
+            if not os.environ.get("VIGILAI_HUB_URL"):
+                return self._json({"error": "Serviço central não configurado."}, 404)
+            try:
+                return self._json(HubClient().request("GET", "/v1/status", timeout=5))
+            except (ValueError, DeliveryError) as error:
+                return self._json({"error": str(error)}, 503)
         if route == "/favicon.svg":
             try:
                 data = FAVICON_PATH.read_bytes()
@@ -325,14 +341,14 @@ class SetupHandler(BaseHTTPRequestHandler):
 <section id='rtmpPushControls' class='source-panel' style='display:none;gap:10px;padding:16px;border:1px solid #dbe4f0;border-radius:11px;background:#f8fafc'><p class='hint' style='margin:0'>O VIGIL.AI gera o endereço de envio. Cole esse endereço no aplicativo da câmera e ative a transmissão RTMP.</p><label>Endereço deste computador na rede<input id='rtmpPublishHost' value='{escape(suggested_lan_ip())}' placeholder='Ex.: 192.168.1.10'></label><p class='hint'>Confirme que esse endereço é alcançável pela câmera. Este fluxo está pronto para rede local; pela internet, configure antes o acesso e a proteção da transmissão.</p><button id='createRtmpChannelButton' class='secondary' type='button' onclick='createRtmpChannel()'>Gerar endereço para câmera</button><div id='rtmpPublishDetails' style='display:none'><label>Endereço para configurar na câmera<input id='rtmpPublishUrl' readonly autocomplete='off'></label><button type='button' class='secondary' onclick='copyRtmpAddress()'>Copiar endereço</button><p id='rtmpPublishStatus' class='status' aria-live='polite'></p></div><input id='rtmpKey' name='rtmp_key' type='hidden'></section>
 <section id='linkedRtmpAddress' style='display:none'><label>Endereço de envio vinculado<input id='linkedRtmpValue' readonly></label><p class='hint'>Use este endereço no aplicativo da câmera. A chave permanece a mesma após reiniciar.</p></section>
 <div id='sourceInput' style='display:none'><input id='source' name='source' value='{escape(source)}' type='hidden'></div><p id='status' class='status'></p>
-<input id='cameraId' name='camera_id' type='hidden'><label>Nome da câmera *</label><input name='camera_name' placeholder='Ex.: Entrada, Caixa ou Estoque'>
+<input id='cameraId' name='camera_id' type='hidden'><label>Nome da câmera *</label><input name='camera_name' placeholder='Ex.: Entrada, Totem ou Estoque'>
 <p id='nameStatus' class='status'></p><button class='secondary' type='button' onclick='testConnection()'>Testar conexão</button>
 <section id='analysisSettings' class='analysis-settings' style='display:none;gap:14px;padding:20px;border:1px solid #dfe6f2;border-radius:14px;background:#fbfcff'>
 <h3>Detecções monitoradas</h3><p class='hint'>Marque apenas as classes que importam para esta câmera. O VIGIL.AI registra um evento quando uma classe selecionada entra em uma área monitorada.</p><div class='info-callout' style='padding:11px 12px;border:1px solid #c9d7fb;border-radius:9px;background:#f2f6ff;color:#344054;font-size:13px;line-height:1.45'><strong>Como escolher:</strong> pessoa, mochila, bolsa e mala são úteis para cenários de acesso e prevenção de furtos. Objetos comuns devem ser ativados somente se forem relevantes para esse ponto, reduzindo alertas desnecessários.</div>
 <div class='detection-grid'>{detection_options}</div><input id='detectionClasses' name='detection_classes' type='hidden'>
-<h3>Áreas monitoradas</h3><p class='hint'>Desenhe os locais em que uma detecção deve gerar evento. Cada área salva seu nome, seus limites e o tipo escolhido.</p><div class='info-callout' style='padding:11px 12px;border:1px solid #c9d7fb;border-radius:9px;background:#f2f6ff;color:#344054;font-size:13px;line-height:1.45'><strong>Tipos de área:</strong> <b>Interesse</b> para uma região geral; <b>Produtos</b> para prateleiras ou expositores; <b>Caixa</b> para pagamento; <b>Entrada</b> e <b>Saída</b> para acessos. No Alpha, o tipo identifica a área na prévia e no evento; todas as áreas monitoram as classes selecionadas.</div>
+<h3>Áreas monitoradas</h3><p class='hint'>Desenhe os locais em que uma detecção deve gerar evento. Cada área salva seu nome, seus limites e o tipo escolhido.</p><div class='info-callout' style='padding:11px 12px;border:1px solid #c9d7fb;border-radius:9px;background:#f2f6ff;color:#344054;font-size:13px;line-height:1.45'><strong>Tipos de área:</strong> <b>Interesse</b> para uma região geral; <b>Produtos</b> para prateleiras ou expositores; <b>Totem</b> para o ponto de autoatendimento; <b>Entrada</b> e <b>Saída</b> para acessos. No Alpha, o tipo identifica a área na prévia e no evento; todas as áreas monitoram as classes selecionadas.</div>
 <label>Nome da área</label><input id='zoneName' name='zone_name' value='Área monitorada' placeholder='Ex.: Área de produtos'>
-<label>Tipo da área</label><select id='zoneType' name='zone_type'><option value='interest'>Área de interesse</option><option value='products'>Produtos</option><option value='checkout'>Caixa</option><option value='entrance'>Entrada</option><option value='exit'>Saída</option></select>
+<label>Tipo da área</label><select id='zoneType' name='zone_type'><option value='interest'>Área de interesse</option><option value='products'>Produtos</option><option value='checkout'>Totem</option><option value='entrance'>Entrada</option><option value='exit'>Saída</option></select>
 <div id='zoneList' class='zone-list' aria-label='Áreas configuradas' style='display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 4px'></div><p class='hint' style='margin:0'>Selecione uma área acima para editar seus dados ou excluí-la.</p><div class='zone-actions' style='display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:6px'><button id='addZoneButton' class='secondary' style='margin:0' type='button' onclick='addZone()'>Adicionar outra área</button><button id='removeZoneButton' class='danger-outline' style='margin:0;background:#fff;color:#b42318;border:1px solid #f5b8b3' type='button' onclick='removeSelectedZone()'>Excluir área selecionada</button></div>
 <input id='zonesJson' name='zones_json' type='hidden'>
 </section>
@@ -535,6 +551,7 @@ setMonitoringView(false);
         rtmp_script = RTMP_UI_SCRIPT.read_text(encoding="utf-8")
         page = page.replace("</main>", f"<script>{rtmp_script}</script></main>")
         telegram = (config.get("pilot") or {}).get("telegram") or {}
+        store_name = str((config.get("store") or {}).get("name") or "").strip()
         telegram_chat = str(telegram.get("chat_id") or "")
         telegram_title = str(telegram.get("chat_title") or "")
         telegram_enabled = bool(telegram.get("enabled") and telegram_chat)
@@ -551,15 +568,52 @@ setMonitoringView(false);
 <hr><h2>Alertas pelo Telegram</h2>
 <p class='hint'>Esta instalação atende um cliente. Crie um grupo privado somente para esse cliente e adicione o bot. O Telegram usa o identificador do grupo; não é necessário informar o telefone de ninguém.</p>
 <div style='padding:16px;border:1px solid #dbe4f0;border-radius:12px;background:#f8fafc;display:grid;gap:12px'>
+<div><label>Nome da loja<input id='storeName' maxlength='80' value='{escape(store_name, quote=True)}'{' readonly' if store_name else ''} placeholder='Informe o nome usado nos alertas'></label><p class='hint'>O instalador define este nome para identificar os alertas. Depois de salvar, use Corrigir nome para alterá-lo.</p><div class='actions'><button type='button' class='secondary' id='storeNameUnlock' onclick='telegramUnlockStoreName()'{' style="display:none"' if not store_name else ''}>Corrigir nome</button><button type='button' class='secondary' onclick='telegramSaveStoreName()'>Salvar nome da loja</button></div></div>
 <p style='margin:0'>{telegram_status}</p><p class='hint' style='margin:0'>{escape(token_status)}</p>
-<ol style='margin:0;padding-left:20px'><li>Crie um bot próprio para esta instalação no BotFather e configure o token no ambiente.</li><li>Crie o grupo privado do cliente e adicione o bot.</li><li>Gere o código abaixo, envie o comando no grupo e clique em Verificar grupo.</li><li>Envie uma mensagem de teste para confirmar o destino.</li></ol>
+<ol style='margin:0;padding-left:20px'><li>Crie um bot próprio para esta instalação no BotFather e configure o token no ambiente.</li><li>Crie o grupo privado do cliente e adicione o bot.</li><li>Gere o código abaixo; peça à pessoa responsável pela revisão que envie o comando no grupo e clique em Verificar grupo. Essa conta do Telegram poderá concluir os casos pelos botões.</li><li>Envie uma mensagem de teste para confirmar o destino.</li></ol>
 <div class='actions'><button type='button' class='secondary' onclick='telegramStart()'>Gerar código de vínculo</button><button type='button' class='secondary' onclick='telegramCheck()'>Verificar grupo</button></div>
 <div id='telegramPairDetails' style='display:none'><p id='telegramBotName' class='hint'></p><label>Comando para enviar no grupo<input id='telegramCommand' readonly autocomplete='off'></label><p class='hint'>O código vence em 5 minutos e vale uma vez. Não compartilhe fora do grupo.</p></div>
 <div class='actions'><button type='button' class='secondary' onclick='telegramTest()'{' disabled' if not telegram_enabled else ''}>Enviar mensagem de teste</button><button type='button' class='danger-outline' onclick='telegramDisconnect()'{' disabled' if not telegram_enabled else ''}>Desvincular grupo</button></div>
 <p id='telegramMessage' class='status' role='status' aria-live='polite'></p></div></section>"""
+        if os.environ.get("VIGILAI_HUB_URL"):
+            try:
+                hub = HubClient()
+                hub_status = hub.request("GET", "/v1/status", timeout=5)
+                if hub_status.get("linked"):
+                    hub_content = ("<p id='hubStatus' data-linked='1'>Grupo vinculado: <strong>" +
+                                   escape(str(hub_status.get("chat_title") or "Grupo privado")) +
+                                   "</strong>. Alertas estão ativos. Para habilitar a revisão, "
+                                   "um administrador do grupo deve responder a uma mensagem do responsável com /revisor@NomeDoBot.</p>"
+                                   "<div class='actions'><button type='button' class='danger-outline' "
+                                   "onclick='telegramHubUnbind()'>Desvincular grupo</button></div>")
+                elif store_name:
+                    enrollment = hub.request("POST", "/v1/enroll", {"store_name": store_name}, timeout=5)
+                    hub_content = ("<p id='hubStatus' data-linked='0'>Aguardando o bot ser adicionado ao grupo.</p>"
+                                   "<p><a class='hub-link' href='" + escape(enrollment["link"], quote=True) +
+                                   "' target='_blank' rel='noopener'>Adicionar bot ao grupo desta loja</a></p>"
+                                   "<p class='hint'>Use este link ao adicionar o bot. Ele vincula o grupo automaticamente e vence em 1 hora. "
+                                   "Se vencer, atualize esta página para gerar outro.</p>")
+                else:
+                    hub_content = "<p id='hubStatus' data-linked='0'>Salve o nome da loja para obter o link do bot.</p>"
+            except (ValueError, DeliveryError, KeyError) as error:
+                hub_content = "<p class='status error'>Serviço central indisponível: " + escape(str(error)) + "</p>"
+            telegram_panel = f"""<section id='telegramSection' style='display:none'>
+<hr><h2>Alertas pelo Telegram</h2>
+<p class='hint'>O instalador cria um grupo privado, adiciona o bot pelo link abaixo e inclui as pessoas do cliente. O vínculo é automático; não é preciso informar telefone nem token do bot nesta instalação.</p>
+<div style='padding:16px;border:1px solid #dbe4f0;border-radius:12px;background:#f8fafc;display:grid;gap:12px'>
+<div><label>Nome da loja<input id='storeName' maxlength='80' value='{escape(store_name, quote=True)}'{' readonly' if store_name else ''} placeholder='Informe o nome usado nos alertas'></label><p class='hint'>Depois de salvar, use Corrigir nome para uma alteração explícita.</p><div class='actions'><button type='button' class='secondary' id='storeNameUnlock' onclick='telegramUnlockStoreName()'{' style="display:none"' if not store_name else ''}>Corrigir nome</button><button type='button' class='secondary' onclick='telegramSaveStoreName()'>Salvar nome da loja</button></div></div>
+{hub_content}<p id='telegramMessage' class='status' role='status' aria-live='polite'></p></div></section>"""
+        policy_controls = f"""<div style='border-top:1px solid #dbe4f0;padding-top:14px'>
+<h3>Preferências de alerta</h3>
+<label style='display:flex;gap:10px;align-items:center'><input id='notifyAttention' type='checkbox' style='width:auto;margin:0'{' checked' if telegram.get('notify_attention') else ''}>Enviar também casos de Atenção ao grupo</label>
+<p class='hint'>Por padrão, Atenção fica apenas em Ocorrências. Casos de Revisar geram aviso imediato.</p>
+<div class='actions'><label>Silenciar das<input id='quietStart' type='time' value='{escape(str(telegram.get('quiet_hours_start') or ''), quote=True)}'></label><label>Até<input id='quietEnd' type='time' value='{escape(str(telegram.get('quiet_hours_end') or ''), quote=True)}'></label></div>
+<p class='hint'>Deixe os dois horários vazios para manter alertas 24 horas. Durante o silêncio, os casos ficam no painel e não são enviados depois.</p>
+<button type='button' class='secondary' onclick='telegramSavePolicy()'>Salvar preferências</button></div>"""
+        telegram_panel = telegram_panel.replace("<p id='telegramMessage'", policy_controls + "<p id='telegramMessage'")
         page = page.replace("<option value='registered'>Câmeras cadastradas</option>",
                             "<option value='registered'>Câmeras cadastradas</option><option value='telegram'>Telegram</option>", 1)
-        telegram_script = (ROOT / "ui" / "telegram_setup.js") if not getattr(sys, "frozen", False) else (Path(sys._MEIPASS) / "ui" / "telegram_setup.js")
+        telegram_script = (APP_ROOT / "ui" / "telegram_setup.js") if not getattr(sys, "frozen", False) else (Path(sys._MEIPASS) / "ui" / "telegram_setup.js")
         page = page.replace("</main>", telegram_panel + "<script>" + telegram_script.read_text(encoding="utf-8") + "</script></main>")
         page = page.replace(
             "</main>",
@@ -658,10 +712,66 @@ setMonitoringView(false);
             if origin and (urlsplit(origin).scheme != "http" or
                            urlsplit(origin).netloc != self.headers.get("Host", "")):
                 return self._json({"error": "Origem da solicitação não autorizada."}, 403)
+            if route == "/telegram/hub-unbind":
+                if not os.environ.get("VIGILAI_HUB_URL"):
+                    return self._json({"error": "Serviço central não configurado."}, 404)
+                try:
+                    return self._json(HubClient().request("POST", "/v1/unbind", {}, timeout=5))
+                except (ValueError, DeliveryError) as error:
+                    return self._json({"error": str(error)}, 503)
+            if route == "/telegram/store-name":
+                length = int(self.headers.get("Content-Length", 0))
+                if length < 1 or length > 512:
+                    return self._json({"error": "Nome da loja inválido."}, 400)
+                values = parse_qs(self.rfile.read(length).decode("utf-8"))
+                name = " ".join(values.get("name", [""])[0].split())
+                if not name or len(name) > 80:
+                    return self._json({"error": "Informe um nome de loja com até 80 caracteres."}, 400)
+                try:
+                    config = load_config()
+                    previous = str((config.get("store") or {}).get("name") or "").strip()
+                    if previous and previous != name and values.get("confirm") != ["1"]:
+                        return self._json({"error": "Confirme a correção do nome da loja."}, 409)
+                    config.setdefault("store", {})["name"] = name
+                    save_config(config)
+                except (OSError, ValueError, TypeError):
+                    LOGGER.exception("Falha ao salvar nome da loja")
+                    return self._json({"error": "Não foi possível salvar o nome da loja."}, 500)
+                if os.environ.get("VIGILAI_HUB_URL"):
+                    try:
+                        HubClient().request("POST", "/v1/store-name", {"store_name": name}, timeout=5)
+                    except (ValueError, DeliveryError):
+                        LOGGER.warning("Nome salvo localmente, mas sincronização com serviço Telegram falhou")
+                        return self._json({"error": "Nome salvo localmente. Serviço Telegram indisponível; tente salvar novamente."}, 503)
+                LOGGER.info("Nome da loja configurado para alertas")
+                return self._json({"status": "saved", "name": name})
+            if route == "/telegram/policy":
+                length = int(self.headers.get("Content-Length", 0))
+                if length < 1 or length > 512:
+                    return self._json({"error": "Preferências inválidas."}, 400)
+                values = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+                notify_attention = values.get("notify_attention", [""])[0] == "1"
+                start = values.get("quiet_hours_start", [""])[0].strip()
+                end = values.get("quiet_hours_end", [""])[0].strip()
+                try:
+                    parse_quiet_hours(start, end)
+                    config = load_config()
+                    telegram = config.setdefault("pilot", {}).setdefault("telegram", {})
+                    telegram.update({"notify_attention": notify_attention,
+                                     "quiet_hours_start": start, "quiet_hours_end": end})
+                    save_config(config)
+                except ValueError as error:
+                    return self._json({"error": str(error)}, 400)
+                except OSError:
+                    LOGGER.exception("Falha ao salvar preferências de alerta")
+                    return self._json({"error": "Não foi possível salvar as preferências."}, 500)
+                return self._json({"status": "saved"})
             if int(self.headers.get("Content-Length", 0)) > 0:
                 return self._json({"error": "Esta ação não aceita dados adicionais."}, 400)
             try:
                 if route == "/telegram/pair":
+                    if ((load_config().get("pilot") or {}).get("telegram") or {}).get("enabled"):
+                        return self._json({"error": "Desvincule o grupo atual antes de criar outro vínculo."}, 409)
                     return self._json(TELEGRAM_PAIRING.start())
                 if route == "/telegram/check":
                     group = TELEGRAM_PAIRING.check()
@@ -674,7 +784,10 @@ setMonitoringView(false);
                     config = load_config()
                     telegram = config.setdefault("pilot", {}).setdefault("telegram", {})
                     telegram.update({"enabled": True, "chat_id": group["chat_id"],
-                                     "chat_title": group["title"], "token_env": TOKEN_ENV})
+                                     "chat_title": group["title"],
+                                     "reviewer_id": str(group["reviewer_id"]),
+                                     "reviewer_name": group.get("reviewer_name", ""),
+                                     "token_env": TOKEN_ENV})
                     save_config(config)
                     return self._json({"status": "linked", "title": group["title"]})
                 if route == "/telegram/test":
@@ -689,7 +802,8 @@ setMonitoringView(false);
                 if route == "/telegram/disconnect":
                     config = load_config()
                     telegram = config.setdefault("pilot", {}).setdefault("telegram", {})
-                    telegram.update({"enabled": False, "chat_id": "", "chat_title": ""})
+                    telegram.update({"enabled": False, "chat_id": "", "chat_title": "",
+                                     "reviewer_id": "", "reviewer_name": ""})
                     save_config(config)
                     return self._json({"status": "disconnected"})
             except TelegramPairingError as error:
@@ -765,7 +879,8 @@ setMonitoringView(false);
                 else:
                     if values.get("confirm") != case_id:
                         raise ValueError("Confirmação de exclusão inválida")
-                    delete_case(directory, case_id, outbox_path=ROOT / "state" / "telegram-outbox.sqlite3")
+                    delete_case(directory, case_id, outbox_path=(ROOT / "state" / "telegram-outbox.sqlite3",
+                                                               ROOT / "state" / "telegram-hub-outbox.sqlite3"))
             except (ValueError, OSError, json.JSONDecodeError) as error:
                 LOGGER.warning("Revisão de caso rejeitada: %s", error)
                 return self._respond(escape(str(error)), 400, "text/plain; charset=utf-8")
@@ -974,33 +1089,55 @@ setMonitoringView(false);
             return self._respond("Não foi possível consultar as ocorrências.", 500, "text/plain; charset=utf-8")
         cards = []
         status_labels = {"recording": "Gravando clipe", "ready": "Clipe pronto", "processing": "Montando clipe", "failed": "Falha ao montar clipe", "no_video": "Sem vídeo"}
-        decision_labels = {"possible_theft": "Possível furto", "confirmed_theft": "Furto confirmado pelo revisor",
-                           "false_alarm": "Alarme falso", "uncertain": "Inconclusivo"}
+        decision_labels = {"not_paid": "Não pago", "paid": "Pago", "false_alarm": "Alarme falso",
+                           "uncertain": "Inconclusivo", "possible_theft": "Possível furto",
+                           "confirmed_theft": "Furto confirmado pelo revisor"}
         for case in cases:
             case_id = escape(case["case_id"])
             timestamp = datetime.fromtimestamp(float(case.get("ended_at", 0))).strftime("%d/%m/%Y %H:%M:%S")
             reasons = ", ".join(sorted({reason for item in case.get("items", []) for reason in item.get("reasons", [])}))
-            reason_labels = {"caixa_nao_observado": "caixa não observado", "tempo_no_caixa_curto": "tempo de caixa curto", "possivel_ocultacao": "possível ocultação"}
+            reason_labels = {"totem_nao_observado": "totem não observado", "tempo_no_totem_curto": "tempo no totem curto", "caixa_nao_observado": "totem não observado", "tempo_no_caixa_curto": "tempo no totem curto", "possivel_ocultacao": "possível ocultação", "associacao_incerta": "associação incerta"}
             readable_reasons = ", ".join(reason_labels.get(reason, reason) for reason in reasons.split(", ") if reason)
             video = ""
             if case.get("video_status") == "ready":
                 video = f"<a class='download' href='/cases/download?id={quote(case_id)}'>Baixar clipe da ocorrência</a>"
                 video += f" <a class='download' href='/cases/export?id={quote(case_id)}'>Exportar caso completo</a>"
             review = case.get("review") or {}
+            if not review.get("decision") and time.time() - float(case.get("ended_at", 0)) >= 48 * 3600:
+                overdue = "<p><strong>Pendente de revisão há pelo menos 48 horas</strong></p>"
+            else:
+                overdue = ""
+            level_label = "Atenção" if case.get("severity") == "attention" else "Revisar"
             review_label = decision_labels.get(review.get("decision"), "Aguardando revisão")
             preserved = bool(review.get("preserved"))
-            deadline = case_expiry_at(case, retention)
-            retention_label = ("Preservação manual: sem exclusão automática" if preserved else
-                               "Exclusão automática prevista: " +
-                               datetime.fromtimestamp(deadline).strftime("%d/%m/%Y") if deadline else
-                               "Retenção indisponível")
-            decisions = (("possible_theft", "Possível furto"), ("false_alarm", "Alarme falso"),
-                         ("uncertain", "Inconclusivo"),
-                         ("confirmed_theft", "Furto confirmado pelo revisor"))
+            deadline = case_expiry_at(case, retention, output_dir=storage)
+            if deadline is not None:
+                retention_label = ("Preservado até " if preserved else "Disponível até ") + \
+                    datetime.fromtimestamp(deadline).strftime("%d/%m/%Y às %H:%M")
+                if uses_current_policy(case, storage) and time.time() >= deadline:
+                    video = ""
+                    retention_label = "Prazo encerrado"
+            else:
+                retention_label = ("Preservação legada sem data de exclusão" if preserved else
+                                   "Retenção indisponível")
+            decisions = (("not_paid", "Não pago"), ("paid", "Pago"),
+                         ("false_alarm", "Alarme falso"), ("uncertain", "Inconclusivo"))
+            if review.get("decision") in {"possible_theft", "confirmed_theft"}:
+                decisions += ((review["decision"], decision_labels[review["decision"]]),)
             decision_options = "".join(
                 f"<option value='{value}'{' selected' if review.get('decision') == value else ''}>{label}</option>"
                 for value, label in decisions
             )
+            history = review.get("history") or []
+            history_rows = "".join(
+                f"<li>{escape(str(item.get('at') or ''))} · "
+                f"{escape(decision_labels.get(item.get('decision'), str(item.get('decision') or '')))} · "
+                f"{escape('Telegram' if item.get('source') == 'telegram' else 'Painel local')}"
+                f"{escape(' · ID ' + str(item['actor_id']) if item.get('actor_id') else '')}</li>"
+                for item in history
+            )
+            history_html = (f"<details><summary>Histórico de revisões ({len(history)})</summary>"
+                            f"<ul>{history_rows}</ul></details>") if history else ""
             missing_count = len(case.get("evidence_missing_events") or [])
             shortened_count = sum(bool(window.get("truncated_before") or window.get("truncated_after"))
                                   for window in case.get("evidence_windows", []))
@@ -1011,7 +1148,10 @@ setMonitoringView(false);
             )
             cards.append(
                 f"<article><div class='head'><strong>{case_id}</strong><span>{escape(timestamp)}</span></div>"
+                f"<p>Nível automático: <b>{level_label}</b></p>"
+                f"{overdue}"
                 f"<p>Revisão: <b>{escape(review_label)}</b> · {escape(status_labels.get(case.get('video_status'), 'Sem estado'))}</p>"
+                f"{history_html}"
                 f"<p>{escape(retention_label)}</p>"
                 f"<p>Indícios: {escape(readable_reasons or 'ver metadados')} · {len(case.get('participants', []))} pessoa(s) associada(s)</p>"
                 f"<p>Associação entre câmeras: {'incerta' if case.get('identity_uncertain') else 'provisória'}. "
@@ -1022,6 +1162,7 @@ setMonitoringView(false);
                 "<label>Classificação humana <select name='decision' required>"
                 "<option value=''>Selecione</option>"
                 f"{decision_options}</select></label>"
+                "<p class='hint'>Não pago: responsável confirmou ausência de pagamento; Pago: houve pagamento; Alarme falso: não houve retirada; Inconclusivo: vídeo insuficiente. A análise automática não confirma nenhuma dessas decisões.</p>"
                 f"<label>Observação <textarea name='note' maxlength='1000' rows='2'>{escape(review.get('note', ''))}</textarea></label>"
                 "<button type='submit'>Salvar revisão</button></form>"
                 f"<form method='post' action='/cases/preserve'><input type='hidden' name='case_id' value='{case_id}'>"
@@ -1045,6 +1186,7 @@ setMonitoringView(false);
             "<main><a href='/'>← Configuração</a><h1>Ocorrências para revisão</h1>"
             "<p>As regras geram hipóteses. O clipe mostra o intervalo ao redor da saída e pode ter lacunas. Classifique como inconclusivo se não houver imagem suficiente; o sistema não comprova furto ou pagamento.</p>"
             f"{storage_notice}"
+            "<p>Cópias baixadas, mensagens já entregues ao Telegram e gravações do DVR/NVR têm gestão separada.</p>"
             f"{content}</main></html>"
         )
         return self._respond(page)
@@ -1052,8 +1194,9 @@ setMonitoringView(false);
     def _download_case(self):
         case_id = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
         try:
-            path = case_path(case_directory(load_config(), ROOT), case_id)
-            metadata = json.loads(path.read_text(encoding="utf-8"))
+            directory = case_directory(load_config(), ROOT)
+            path = case_path(directory, case_id)
+            metadata, _ = read_available_case(directory, case_id)
             if metadata.get("case_id") != case_id or metadata.get("video_status") != "ready":
                 raise FileNotFoundError(case_id)
             video = path.with_name("evidencia.mp4")
@@ -1062,6 +1205,7 @@ setMonitoringView(false);
             return self._respond("Evidência indisponível.", 404, "text/plain; charset=utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "video/mp4")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Disposition", f'attachment; filename="{case_id}-evidencia.mp4"')
         self.send_header("Content-Length", str(size))
         self.end_headers()
@@ -1081,6 +1225,7 @@ setMonitoringView(false);
                 archive.seek(0)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Disposition", f'attachment; filename="{case_id}-completo.zip"')
                 self.send_header("Content-Length", str(size))
                 self.end_headers()

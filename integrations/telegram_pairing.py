@@ -1,6 +1,7 @@
 """One-installation Telegram group pairing for the local configurator."""
 
 import os
+import json
 import re
 import secrets
 import time
@@ -67,7 +68,8 @@ class TelegramPairing:
             code, created_at = self.code, self.created_at
         # A dedicated bot belongs to this installation. Read only recent updates;
         # a private chat or an old command cannot bind a customer group.
-        updates = self.request("getUpdates", {"offset": -100, "limit": 100, "timeout": 0})
+        updates = self.request("getUpdates", {"offset": -100, "limit": 100, "timeout": 0,
+                                              "allowed_updates": json.dumps(["message"])})
         for update in reversed(updates or []):
             message = update.get("message") or update.get("channel_post") or {}
             chat = message.get("chat") or {}
@@ -78,9 +80,15 @@ class TelegramPairing:
                 continue
             if float(message.get("date", 0)) < created_at - 2:
                 continue
+            sender = message.get("from") or {}
+            reviewer_id = sender.get("id")
+            if not isinstance(reviewer_id, int) or reviewer_id <= 0 or sender.get("is_bot"):
+                raise TelegramPairingError("Peça à pessoa responsável que envie o comando no grupo.")
             with self.lock:
                 if self.code != code:
                     raise TelegramPairingError("O código já foi utilizado. Gere outro código.")
                 self.code = None
-            return {"chat_id": str(chat["id"]), "title": str(chat.get("title") or "Grupo privado")}
+            return {"chat_id": str(chat["id"]), "title": str(chat.get("title") or "Grupo privado"),
+                    "reviewer_id": str(reviewer_id),
+                    "reviewer_name": str(sender.get("first_name") or sender.get("username") or "Responsável")[:80]}
         return None

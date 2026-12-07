@@ -6,7 +6,7 @@ um executável FFmpeg. O executável Windows incluído nesse wheel anuncia
 licença BSD-2-Clause; o executável e seus componentes têm termos próprios.
 
 O build do núcleo coleta esse executável para que os clipes H.264 funcionem
-no pacote portátil. Antes de distribuir comercialmente uma build com ele,
+no pacote instalado. Antes de distribuir comercialmente uma build com ele,
 verificar os avisos e textos de licença exigidos, o código-fonte correspondente
 à versão distribuída e a relação entre o executável GPL e o aplicativo.
 Essa conferência de distribuição **ainda não foi concluída**. A documentação

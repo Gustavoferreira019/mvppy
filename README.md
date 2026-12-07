@@ -1,8 +1,8 @@
-# VIGIL.AI — Alpha 0.3.3
+# VIGIL.AI — desenvolvimento após Alpha 0.3.3
 
-VIGIL.AI é um protótipo de vigilância inteligente para executar localmente, receber vídeo de câmeras, detectar pessoas e objetos configurados em áreas nomeadas e salvar clipes de eventos com metadados de análise. Esta documentação descreve o estado da versão Alpha para desenvolvedores e para quem precisa preparar uma instalação de teste.
+VIGIL.AI é um protótipo de vigilância inteligente para executar localmente, receber vídeo de câmeras, detectar pessoas e objetos configurados em áreas nomeadas e salvar clipes de eventos com metadados de análise. O primeiro piloto tem como público o minimercado autônomo, sem atendente: o responsável acompanha possíveis perdas enquanto o cliente se atende no totem. Esta documentação descreve o estado da versão Alpha para desenvolvedores e para quem precisa preparar uma instalação de teste.
 
-Para discutir o comportamento do produto e as decisões pendentes com os sócios, consulte as [regras de negócio da Alpha 0.3.2](docs/negocio/REGRAS-DE-NEGOCIO-ALPHA-0.3.2.md).
+O [escopo do primeiro piloto](docs/negocio/ESCOPO-PILOTO.md) registra o foco em minimercados autônomos e a nomenclatura atual. As [regras de negócio da Alpha 0.3.2](docs/negocio/REGRAS-DE-NEGOCIO-ALPHA-0.3.2.md) permanecem como referência histórica anterior a essa decisão.
 
 Para medir tamanho e fidelidade de vídeo sem alterar o gravador, use o [benchmark de compressão](docs/desenvolvimento/BENCHMARK-COMPRESSAO.md).
 
@@ -25,7 +25,7 @@ Para medir tamanho e fidelidade de vídeo sem alterar o gravador, use o [benchma
 A tela de edição de cada câmera agora possui dois blocos de análise:
 
 - **Detecções monitoradas**, organizadas em Pessoas, Volumes pessoais e Objetos comuns. A seleção fica salva no cadastro daquela câmera.
-- **Áreas monitoradas**, com nome e tipo (Área de interesse, Produtos, Caixa, Entrada ou Saída). A área é desenhada sobre a prévia e armazenada em coordenadas normalizadas.
+- **Áreas monitoradas**, com nome e tipo (Área de interesse, Produtos, Totem, Entrada ou Saída). A área é desenhada sobre a prévia e armazenada em coordenadas normalizadas. O tipo técnico `checkout` permanece para ler cadastros anteriores.
 
 O núcleo executa uma inferência com a união das classes usadas pelas câmeras e filtra os eventos de entrada em áreas conforme o perfil de cada uma. As classes necessárias às regras do piloto (pessoa, volumes pessoais e `pilot.product_classes`) também entram na inferência. Cada câmera possui seu próprio rastreador local, reiniciado se a fonte reconectar. Os eventos informam `camera_id`, `zone_id`, `zone_name`, `track_id` local e, quando possível, um `visit_id` temporário.
 
@@ -35,27 +35,31 @@ O modelo OpenVINO `person-reidentification-retail-0287` extrai uma descrição v
 
 `events/interactions.py` observa objetos genéricos que o YOLO consegue detectar em uma área do tipo **Produtos**: garrafa, copo, notebook e celular. Movimento após proximidade de uma pessoa gera uma hipótese de retirada; proximidade estável de outra pessoa gera hipótese de transferência; objeto visível sem pessoa pode indicar devolução ou item deixado para trás. O desaparecimento de um objeto perto de uma bolsa gera hipótese de ocultação. Essas regras não reconhecem latas, SKUs, produtos pequenos, mãos, pagamento ou ocultação em roupas.
 
-`events/visit_rules.py` acumula o tempo observado no tipo **Caixa** por item, reiniciando a contagem para um novo item. Quando a pessoa deixa a área **Saída** e não reaparece por 3 segundos, o motor pode abrir um caso se o item ainda estiver associado a ela e não houver passagem observada no caixa, o tempo observado for menor que `pilot.minimum_checkout_seconds` ou houver hipótese de ocultação. Um caso é sempre **possível ocorrência para revisão**, nunca confirmação de furto. A câmera de saída precisa continuar conectada; o desaparecimento da imagem não prova que a pessoa cruzou a porta.
+`events/visit_rules.py` acumula o tempo observado na área **Totem** por item, reiniciando a contagem para um novo item. Quando a pessoa deixa a área **Saída** e não reaparece por 3 segundos, o motor pode abrir um caso se o item ainda estiver associado a ela e não houver passagem observada no totem, o tempo observado for menor que `pilot.minimum_checkout_seconds` ou houver hipótese de ocultação. Um caso é sempre **possível ocorrência para revisão**, nunca confirmação de furto. A câmera de saída precisa continuar conectada; o desaparecimento da imagem não prova que a pessoa cruzou a porta. O sistema ainda não recebe transações do totem.
 
 `recording/continuous.py` mantém um buffer temporário por câmera na resolução recebida e com até 30 fps efetivos, em segmentos H.264 de até 10 segundos e por até 15 minutos (`pilot.segment_seconds`, `retention_seconds`). `recording/video_writer.py` usa o FFmpeg do pacote `imageio-ffmpeg` com x264 CRF 20 e preset `veryfast`; a captura ainda passa por JPEG antes da gravação, portanto há recompressão e possível perda de detalhes. O vídeo final usa a cadência observada, limitada a 30 fps, e a resolução recebida; não amplia artificialmente a imagem. Quando a saída abre um caso, `recording/cases.py` cria **um clipe centrado no instante da saída observada**. A duração padrão solicitada é 30 segundos: 15 antes e 15 depois. O configurador permite ajustar a duração total de 2 a 60 segundos por câmera. A metade posterior é aguardada sem bloquear o monitoramento, e o caso pendente é persistido para sobreviver a reinícios. O sistema preserva apenas os segmentos necessários ao clipe. Se faltar imagem, o intervalo indisponível fica registrado em `caso.json` (`evidence_gaps`). O caso fica em `events/clips/cases/C-.../` com `caso.json`, `originais/` e `evidencia.mp4`. Este clipe **não é a visita completa**.
 
 No pacote Windows, esse diretório fica dentro de `core/events/clips`; em desenvolvimento, fica em `events/clips` na raiz do projeto. Clipes comuns, segmentos temporários e casos usam a mesma raiz absoluta definida por `recording.output_dir`.
 
-O painel tem **Revisar ocorrências** em `/cases`: mostra indícios, estado do vídeo, download do clipe, exportação completa sob demanda, preservação e exclusão manual. A classificação humana pode ser **Possível furto**, **Furto confirmado pelo revisor**, **Alarme falso** ou **Inconclusivo**; ela fica em `revisao.json` sem alterar o caso produzido pelo algoritmo. `recording/review.py` aplica a retenção ao iniciar o núcleo e depois a cada hora: 7 dias após classificar alarme falso, 90 dias após confirmar furto, 30 dias após o evento para os demais. `pilot.case_retention_days` ajusta os prazos. Casos preservados manualmente e casos com envio ao Telegram ainda pendente não expiram. Incidentes comuns por área expiram após `recording.incident_retention_days` (30 dias por padrão). A exclusão manual cancela envios ainda pendentes, mas uma requisição já em andamento pode chegar ao Telegram; mensagens já entregues e gravações do DVR/NVR permanecem. A exportação ZIP contém `evidencia.mp4`, segmentos originais do caso, JSONs, `RESUMO.txt` e `manifesto.json` com SHA-256. Os hashes verificam alterações posteriores à exportação e não autenticam a origem do vídeo.
+O painel tem **Revisar ocorrências** em `/cases`: mostra indícios, estado do vídeo, download do clipe, exportação completa sob demanda, preservação e exclusão manual. A classificação humana agora oferece **Não pago**, **Pago**, **Alarme falso** e **Inconclusivo**; os valores antigos continuam legíveis. `revisao.json` guarda o estado atual e um histórico de cada classificação ou correção, com horário e origem. O painel local ainda não tem contas de usuário, portanto registra a origem como painel, sem identidade pessoal. As novas gravações usam retenção de 7 dias para clipes comuns e 30 dias para ocorrências. Alarmes falsos vencem em até 7 dias após a revisão, limitados a 30 dias do evento. A preservação manual estende o prazo para até 90 dias do evento. Veja [Seção 8](docs/negocio/SECAO-8-RETENCAO.md) para migração do acervo e limpeza das filas. A exportação ZIP contém `evidencia.mp4`, segmentos originais do caso, JSONs, `RESUMO.txt` e `manifesto.json` com SHA-256. Os hashes verificam alterações posteriores à exportação e não autenticam a origem do vídeo.
 
-O envio ao Telegram é opcional e começa desligado. Para o piloto, cada instalação usa **um bot próprio e um grupo privado do cliente**; o número de telefone não é um destino da API. Crie o bot com o BotFather e forneça o token a **ambos os processos** por meio da variável de ambiente `VIGILAI_TELEGRAM_BOT_TOKEN` antes de iniciar o launcher. Por exemplo, no PowerShell que iniciará o programa: `$env:VIGILAI_TELEGRAM_BOT_TOKEN = 'token-do-bot'`. O token não deve ser colocado no YAML ou versionado. Na aba **Telegram**, gere um código, adicione o bot ao grupo, envie o comando mostrado (`/vincular@NomeDoBot CODIGO`) dentro desse grupo e clique em **Verificar grupo**. O painel valida o token, confirma que o bot consegue escrever no grupo e grava apenas `chat_id` e nome do grupo em `config/config.yaml`; **Enviar mensagem de teste** confirma o destino. Desvincular limpa o destino e desativa os avisos. O bot deve ser exclusivo desta instalação: `getUpdates` é usado para localizar o comando, portanto várias instalações compartilhando o mesmo token podem disputar mensagens. Em nuvem, injete o token pelo gerenciador de segredos do ambiente; uma instância central multicliente exigirá roteamento e isolamento próprios.
+O envio ao Telegram é opcional. Há dois modos. **Bot compartilhado:** configure `VIGILAI_HUB_URL`, `VIGILAI_HUB_INSTALLATION_ID` e `VIGILAI_HUB_INSTALLATION_KEY` (em desenvolvimento, no ambiente do `run-dev`; na versão instalada, em `config\vigilai.env` da pasta de dados) e execute uma instância separada de `integrations/telegram_hub.py` com o token do bot. Na aba Telegram, salve o nome da loja e use o link exclusivo para adicionar o bot ao grupo privado. O vínculo é automático; cada loja tem seu grupo, mas o token fica somente no hub. Um administrador designa o responsável respondendo a uma mensagem dele com `/revisor@NomeDoBot`. O hub registra quem respondeu. Consulte [TELEGRAM-HUB.md](docs/desenvolvimento/TELEGRAM-HUB.md) para provisionamento, limites e implantação. O serviço central ainda não está hospedado ou incluído no instalador.
 
-O sistema manda um aviso ao abrir o caso e, após gravar a metade posterior, envia **o clipe da ocorrência**, se tiver até 8 MB. Acima desse teto interno, envia orientação para consultar o arquivo no painel local. As mensagens não incluem identificação civil nem afirmam que houve furto. Alertas antigos da fila não são redirecionados a um novo grupo após a troca de vínculo. O grupo deve ser administrado pelo cliente e conter somente pessoas autorizadas a ver as imagens.
+**Modo legado, um bot por instalação:** sem `VIGILAI_HUB_URL`, crie um bot com o BotFather e forneça `VIGILAI_TELEGRAM_BOT_TOKEN` a ambos os processos. No painel, gere um código, adicione o bot ao grupo e peça ao responsável que envie `/vincular@NomeDoBot CODIGO`; **Verificar grupo** vincula o destino e a conta responsável. O mesmo token não pode ser compartilhado entre instalações desse modo, pois os consumidores de `getUpdates` disputariam mensagens. Nos dois modos, o número de telefone não é um destino da API e o nome da loja continua na aba Telegram, somente para leitura após salvar até usar **Corrigir nome**.
 
-`integrations/outbox.py` guarda cada envio em `state/telegram-outbox.sqlite3` antes da chamada à API. A chave `case_id:tipo` impede que a mesma intenção seja enfileirada duas vezes. Erros temporários recebem novas tentativas com espera progressiva; respostas definitivas, como HTTP 400/403, ficam em estado `failed`. Após reinício, envios pendentes são retomados e evidências interrompidas são remontadas a partir dos segmentos originais preservados. O estado da fila aparece em `runtime_status.json`, em `pilot_cases.telegram_deliveries`. A entrega é **pelo menos uma vez**: se o Telegram aceitar uma mensagem e a resposta se perder, uma tentativa posterior pode gerar duplicata. O identificador do caso permite reconhecê-la.
+Para casos com notificação habilitada, o sistema manda um aviso ao abrir o caso e, após gravar a metade posterior, envia **o clipe da ocorrência**, se tiver até 8 MB. Acima desse teto interno, envia orientação para consultar o arquivo no painel local. As mensagens não incluem identificação civil nem afirmam que houve furto. Alertas antigos da fila não são redirecionados a um novo grupo após a troca de vínculo. O grupo deve ser administrado pelo cliente e conter somente pessoas autorizadas a ver as imagens.
+
+Na parte visual da Seção 4, casos de **Revisar** notificam o Telegram e casos de **Atenção** ficam no painel por padrão; a aba Telegram permite também enviar Atenção e definir um horário silencioso para casos. Todos os casos gerados continuam com clipe local. `pilot.exit_absence_seconds` (padrão 3 s) e `pilot.minimum_checkout_seconds` (padrão 15 s) são parâmetros técnicos do YAML. As regras e as partes em espera por dados de venda estão em [SECAO-4-AUTOATENDIMENTO.md](docs/negocio/SECAO-4-AUTOATENDIMENTO.md). A preferência de Atenção e o silêncio não afetam avisos técnicos de câmera offline.
+
+`integrations/outbox.py` guarda cada envio em `state/telegram-outbox.sqlite3` (legado) ou `state/telegram-hub-outbox.sqlite3` (hub) antes da chamada à API. A chave `case_id:tipo` impede que a mesma intenção seja enfileirada duas vezes. Erros temporários recebem novas tentativas com espera progressiva; respostas definitivas, como HTTP 400/403, ficam em estado `failed`. Após reinício, envios pendentes são retomados e evidências interrompidas são remontadas a partir dos segmentos originais preservados. O estado da fila aparece em `runtime_status.json`, em `pilot_cases.telegram_deliveries`. A entrega é **pelo menos uma vez**: se o Telegram aceitar uma mensagem e a resposta se perder, uma tentativa posterior pode gerar duplicata. O identificador do caso permite reconhecê-la.
 
 Com o Telegram habilitado, `capture/health.py` observa cada câmera ativa. Se ela permanecer sem quadros por `pilot.camera_offline_alert_seconds` (padrão: 30 s), enfileira um aviso de indisponibilidade; quando os quadros retornam, enfileira um aviso de recuperação. Uma queda curta não gera mensagem. O estado da queda fica em `state/camera_health.json`, para evitar repetir avisos após reiniciar o núcleo. A recuperação aguarda o envio do aviso de queda na fila. O estado por câmera aparece em `runtime_status.json`, em `capture_states` e `camera_outages`. Sem Telegram configurado, o monitoramento continua, mas não são enviados avisos externos.
 
 Fontes RTSP/RTMP rodam em `capture/worker.py`, num processo isolado por câmera. O núcleo recebe quadros JPEG pelo pipe com o horário de captura e aceita até 30 quadros por segundo, respeitando o que a câmera entrega. Se o leitor parar de responder, apenas ele é encerrado e inicia-se a reconexão progressiva. A conversão para JPEG ainda acrescenta perda de compressão e custo de CPU; medir qualidade e capacidade com as câmeras reais do piloto. Perda de uma câmera de saída não é interpretada como saída de pessoa. A captura mantém uma fila limitada a 60 quadros compactados por câmera, que o núcleo esvazia em ordem para alimentar os gravadores; a inferência continua usando somente o quadro mais recente. Se o processamento ficar atrasado por mais tempo do que a fila suporta, quadros são descartados com aviso no log e contador `recording_frames_dropped` no estado da câmera. O gravador usa a cadência observada dos quadros para reproduzir trechos regulares na velocidade certa. Quadros perdidos geram um corte e um intervalo documentado, sem interpolação ou congelamento artificial.
 
-O launcher reinicia o núcleo quando ele encerra inesperadamente, até cinco vezes em cinco minutos. Os logs removem URLs de rede e credenciais; testes de conexão enviam os dados por POST, e a prévia usa ID da câmera ou autorização temporária. `config/config.yaml` é local e ignorado pelo Git; se ele não existir, o programa o cria a partir de `config/config.template.yaml` sem substituir configurações salvas. O YAML local ainda contém credenciais em texto simples, então seu acesso no sistema operacional deve ser restrito.
+Na versão instalada, o Windows reinicia o núcleo e o painel quando eles encerram inesperadamente. Os logs do programa removem URLs de rede e credenciais. A saída bruta dos processos, gravada em `logs\services` pelos serviços, não passa por esse filtro e pode conter mensagens nativas do OpenCV/FFmpeg com endereços de câmera; ela fica na pasta de dados restrita a administradores e não deve ser compartilhada sem revisão. Testes de conexão enviam os dados por POST, e a prévia usa ID da câmera ou autorização temporária. `config/config.yaml` é local e ignorado pelo Git; se ele não existir, o programa o cria a partir de `config/config.template.yaml` sem substituir configurações salvas. O YAML local ainda contém credenciais em texto simples, então seu acesso no sistema operacional deve ser restrito.
 
-Para o piloto, cadastre câmeras com áreas **Produtos**, **Caixa** e **Saída** que cubram os pontos relevantes. A associação entre câmeras e as hipóteses de interação ainda precisam ser medidas com vídeos reais, incluindo pessoas parecidas, oclusões, múltiplas pessoas, produtos pequenos e perda de conexão. A implementação atual é uma base testável de regras e evidência, não um detector validado de furto.
+Para o piloto, cadastre câmeras com áreas **Produtos**, **Totem** e **Saída** que cubram os pontos relevantes. A associação entre câmeras e as hipóteses de interação ainda precisam ser medidas com vídeos reais, incluindo pessoas parecidas, oclusões, múltiplas pessoas, produtos pequenos e perda de conexão. A implementação atual é uma base testável de regras e evidência, não um detector validado de furto.
 
 ## Limites importantes do Alpha
 
@@ -79,10 +83,11 @@ O modelo de reidentificação foi baixado da origem oficial do Open Model Zoo e 
 | `ui/renderer.py` | Renderização da grade, caixas coloridas, classes e confiança das detecções. |
 | `ui/configurator_ui.js`, `ui/configurator_ui.css` | Navegação, etapas do cadastro e layout responsivo do configurador. |
 | `integrations/` | Integrações externas para avisos e entrega de evidências. |
-| `launcher.py` | Orquestração do pacote executável: inicia o núcleo, o configurador e abre o navegador. |
+| `runtime_paths.py` | Resolve a pasta de dados (desenvolvimento ou instalada) e carrega `config/vigilai.env`. |
+| `installer/vigilai.iss` | Script do Inno Setup: instalação, serviços do Windows, pasta de dados e desinstalação. |
 | `config/config.yaml` | Configuração persistida das câmeras e parâmetros do sistema. |
 | `config/config.template.yaml` | Configuração inicial vazia usada para criar cada pacote de cliente. |
-| `docs/cliente/` | Manual do usuário e notas de versão distribuídos dentro do ZIP. |
+| `docs/cliente/` | Manual do usuário e notas de versão distribuídos com o instalador. |
 | `models/` | Peso YOLO de detecção e modelo OpenVINO de reidentificação usados pelo monitoramento, com avisos de licença. |
 
 ## Requisitos de desenvolvimento
@@ -114,7 +119,7 @@ Para iniciar núcleo e configurador no mesmo terminal, execute na raiz do projet
 .\scripts\run-dev.ps1
 ```
 
-O terminal identifica as linhas como `[CORE]` e `[CONFIG]`. Em desenvolvimento, não são criados arquivos de log; pressione `Ctrl+C` para encerrar os dois processos. Se a execução de scripts PowerShell estiver bloqueada, use `venv\Scripts\python.exe scripts\run_dev.py`.
+O terminal identifica as linhas como `[CORE]` e `[CONFIG]`. Em desenvolvimento, não são criados arquivos de log, exceto as métricas do piloto em `logs/metricas/`, ignorada pelo Git; pressione `Ctrl+C` para encerrar os dois processos. Se a execução de scripts PowerShell estiver bloqueada, use `venv\Scripts\python.exe scripts\run_dev.py`.
 
 Também é possível iniciar manualmente em dois terminais com o ambiente virtual ativo:
 
@@ -128,19 +133,21 @@ python setup_server.py
 
 Depois abra `http://127.0.0.1:8765`. O painel precisa estar ativo para configurar fontes; o monitoramento continua no `app.py`. Para encerrar, volte aos terminais e pressione `Ctrl+C`.
 
-Também existe o `launcher.py`, que inicia os dois processos quando os executáveis internos do pacote estão presentes. Rodar `python launcher.py` diretamente só é útil durante a preparação do pacote; para uso do cliente, utilize o executável empacotado descrito abaixo.
+Na versão instalada, os dois processos rodam como serviços do Windows, sem launcher.
 
 ## RTMP para desenvolvimento
 
 O painel pode receber a publicação de uma câmera RTMP por meio do MediaMTX integrado ao pacote Windows. Para desenvolvimento local, execute `.\venv\Scripts\python.exe scripts\fetch_mediamtx.py` uma vez; o build de release baixa, verifica e inclui o receptor automaticamente. O VIGIL.AI também lê URLs RTMP/RTMPS de servidores externos. O fluxo e os limites de rede estão em [docs/desenvolvimento/RTMP.md](docs/desenvolvimento/RTMP.md).
 
-## Executar o pacote Alpha
+## Executar o pacote
 
-O artefato desta entrega é `VigilAI-alpha-0.3.2.zip`. Extraia o ZIP em uma pasta com permissão de escrita e execute o `.exe` de mesmo nome. O launcher inicia o núcleo e o configurador, abre o navegador local e encerra o configurador quando o núcleo termina.
+A entrega é o instalador `VigilAI-<versão>-Setup.exe`. Ele instala o programa em `C:\Program Files\VIGIL.AI` e pede uma pasta de dados, por padrão `C:\ProgramData\VIGIL.AI`, onde ficam a configuração, as gravações, as filas de envio e os logs. O núcleo (`VigilAICore`) e o painel (`VigilAIConfig`) passam a ser serviços do Windows. Eles iniciam com o computador, sem login, e o Windows os reinicia em caso de falha. O painel continua em `http://127.0.0.1:8765`, com atalho no menu Iniciar. Uma nova versão é instalada por cima e preserva a pasta de dados. A desinstalação pelo Painel de Controle pergunta se os dados devem ser mantidos. Detalhes, parâmetros e roteiro de validação estão em [docs/desenvolvimento/INSTALADOR.md](docs/desenvolvimento/INSTALADOR.md).
 
-A pasta extraída precisa permanecer inteira: o executável depende de `core/`, `configurator/`, `config/`, do modelo e dos arquivos de runtime. O YAML e os clipes ficam na pasta do pacote, para que a instalação seja portátil e possa ser copiada para outro computador.
+As versões até a Alpha 0.3.3 eram distribuídas em um ZIP portátil, com launcher. Esse formato foi descontinuado. Para migrar um equipamento, veja a seção de limitações do guia do instalador.
 
-A instalação inicia sem câmeras. O cadastro salvo fica em `config/config.yaml` dentro da pasta da instalação. Ao fechar e abrir novamente o VIGIL.AI, o núcleo recarrega esse arquivo e restaura as mesmas fontes, zonas, detecções e tempos.
+A instalação inicia sem câmeras. O cadastro salvo fica em `config/config.yaml` dentro da pasta de dados. Ao reiniciar, o núcleo recarrega esse arquivo e restaura as mesmas fontes, zonas, detecções e tempos. Em desenvolvimento, a pasta de dados é a raiz do projeto. A variável `VIGILAI_DATA_DIR` aponta outra pasta, por exemplo para testes.
+
+Serviços do Windows não enxergam as variáveis de ambiente do usuário. Na versão instalada, as credenciais do hub (`VIGILAI_HUB_*`) ou o token do modo anterior (`VIGILAI_TELEGRAM_BOT_TOKEN`) ficam em `config\vigilai.env` dentro da pasta de dados. Esse arquivo é criado pelo instalador com os nomes comentados.
 
 ## Fluxo do painel
 
@@ -160,7 +167,7 @@ Ao mudar o tipo de fonte, a seleção anterior, a prévia, a zona e o estado do 
 
 **Câmera que envia RTMP** — informe um nome, confirme o endereço do computador na rede e gere a URL exclusiva. Configure essa URL como destino no aplicativo da câmera. O painel aguarda um quadro real antes de liberar prévia e salvamento. O canal permanece vinculado ao cadastro e é restaurado no reinício. Para usar a internet, ainda é necessário configurar roteamento e transporte protegido.
 
-Para um NVR com várias câmeras, cada canal que será monitorado deve ter um cadastro próprio (por exemplo, `NVR Entrada`, `NVR Caixa` e `NVR Estoque`). Isso permite áreas, classes e um estado independente por canal. Canais sem cadastro não entram no processamento.
+Para um NVR com várias câmeras, cada canal que será monitorado deve ter um cadastro próprio (por exemplo, `NVR Entrada`, `NVR Totem` e `NVR Estoque`). Isso permite áreas, classes e um estado independente por canal. Canais sem cadastro não entram no processamento.
 
 ## Zona, eventos e clipes
 
@@ -230,6 +237,8 @@ Prefira alterar o YAML pelo painel. A lista `detector.classes` define as classes
 
 `capture.connection` é uma configuração avançada do sistema. Para fontes de rede, o VIGIL.AI limita a abertura do stream, a espera por quadro e as tentativas de reconexão. Quando uma câmera cai, as tentativas seguem um backoff de `reconnect_initial_seconds` até `reconnect_max_seconds`; após `reconnect_stable_seconds` de vídeo estável, a próxima falha volta ao intervalo inicial.
 
+O Telegram envia alertas imediatos para até 10 casos por loja em cada hora. O resumo dos excedentes sai ao fechar a hora. O revisor responde ao resumo com `/clipes` para pedir até cinco evidências disponíveis por vez. A fila inclui a imagem da retirada quando o quadro está disponível no buffer. Ocorrências pendentes há pelo menos 48 horas recebem destaque no painel local.
+
 ## Estado e diagnóstico
 
 `runtime_status.json` é escrito pelo monitoramento para indicar câmeras ativas, erros, estado da conexão e última atualização. Ele é um artefato local e não deve ser versionado. Uma tela preta com `Câmera/NVR sendo utilizada` significa que a fonte está ocupada pelo `app.py`; `OFFLINE` significa que a fonte não respondeu. O painel informa quando a câmera está conectando, reconectando ou sem entregar quadros.
@@ -246,13 +255,26 @@ Mensagens comuns:
 
 ### Diagnóstico de fontes
 
-O teste de uma fonte captura as falhas do OpenCV sem encerrar o configurador. A resposta informa um código técnico, como `SOURCE_OPEN_FAILED`. O log do teste usa somente nome da câmera, operação, tipo e código; durante o monitoramento, o leitor isolado transmite o código da falha ao núcleo, que registra nome, código, tentativa e espera para reconexão. O stderr bruto desse leitor é descartado, evitando duplicação e vazamento de dados da fonte. Em desenvolvimento, as mensagens aparecem somente no terminal. No pacote portátil, os arquivos ficam em `core/logs/`: `core-AAAA-MM-DD-NNN.log` registra processamento e eventos/casos; `configurator-AAAA-MM-DD-NNN.log` registra o painel e revisões; `mediamtx-AAAA-MM-DD-NNN.log` registra o receptor RTMP. `core-stdio-*` e `configurator-stdio-*` guardam stdout/stderr dos processos, inclusive avisos de bibliotecas nativas do processo principal. Cada família abre um novo arquivo ao mudar o dia ou atingir 10 MiB; arquivos com mais de 14 dias são removidos, e cada família fica abaixo de aproximadamente 50 MiB (250 MiB para as cinco famílias). Sob muitas falhas, o limite de espaço pode eliminar logs antes de 14 dias. `launcher_error.log` guarda apenas o erro mais recente do iniciador. Dados e vídeos de ocorrências têm retenção separada.
+O teste de uma fonte captura as falhas do OpenCV sem encerrar o configurador. A resposta informa um código técnico, como `SOURCE_OPEN_FAILED`. O log do teste usa somente nome da câmera, operação, tipo e código; durante o monitoramento, o leitor isolado transmite o código da falha ao núcleo, que registra nome, código, tentativa e espera para reconexão. O stderr bruto desse leitor é descartado, evitando duplicação e vazamento de dados da fonte. Em desenvolvimento, as mensagens aparecem somente no terminal. Na versão instalada, os arquivos ficam em `logs\` na pasta de dados: `core-AAAA-MM-DD-NNN.log` registra processamento e eventos/casos; `configurator-AAAA-MM-DD-NNN.log` registra o painel e revisões; `mediamtx-AAAA-MM-DD-NNN.log` registra o receptor RTMP. A saída bruta dos serviços fica em `logs\services\`. Cada família abre um novo arquivo ao mudar o dia ou atingir 10 MiB; arquivos com mais de 35 dias são removidos, para cobrir os 30 dias do piloto, e cada família fica abaixo de aproximadamente 110 MiB. Sob muitas falhas, o limite de espaço pode eliminar logs antes de 35 dias. Dados e vídeos de ocorrências têm retenção separada.
+
+### Métricas do piloto
+
+O núcleo mede o que o piloto precisa avaliar e grava em `logs\metricas\metricas-AAAA-MM-DD.jsonl`, uma linha JSON por medição, por 90 dias. Em desenvolvimento, a pasta fica em `logs\metricas\` na raiz do projeto. As linhas contêm só números e identificadores de câmera e de caso, sem endereços nem credenciais.
+
+| `kind` | Quando | Campos principais |
+|---|---|---|
+| `core_started` / `core_stopped` | Início e encerramento normal do núcleo | `version`, `cameras` |
+| `performance` | A cada 5 minutos | CPU média e máxima do VIGIL.AI (núcleo e leitores de captura) e do computador, memória máxima; por câmera, quadros recebidos e análises por segundo, tempo médio e máximo de análise e quadros descartados na gravação |
+| `camera_outage` | Fim de cada período sem imagem, mesmo curto e sem alerta | `camera_id`, `since`, `until`, `seconds` |
+| `delivery` | Alerta ou clipe entregue ao Telegram | `case_id`, `message` (`alert` ou `evidence`), `seconds` desde a saída do cliente, `attempts` |
+
+O mesmo resumo de desempenho aparece no `core-*.log`, e a entrega registra "Caso … entregue N s após a saída". O valor ao vivo, medido nos últimos 5 segundos, fica em `performance` no `runtime_status.json`. Um intervalo sem linhas `performance` indica que o núcleo esteve parado; se faltar `core_stopped` antes do `core_started` seguinte, o encerramento foi abrupto (falha ou desligamento). O tempo de `evidence` inclui a espera pelo vídeo posterior à saída e, para clipes retidos pela cota, a espera até a liberação.
 
 ## Verificações antes de um commit
 
 ```powershell
 python -m unittest discover -s tests -v
-python -m py_compile app.py setup_server.py launcher.py capture\capture.py capture\worker.py capture\health.py capture\redaction.py tracking\reid.py tracking\visits.py events\interactions.py events\visit_rules.py events\exit_watcher.py recording\continuous.py recording\cases.py recording\review.py integrations\outbox.py integrations\telegram.py
+python -m py_compile app.py setup_server.py runtime_paths.py capture\capture.py capture\worker.py capture\health.py capture\redaction.py observability\metrics.py tracking\reid.py tracking\visits.py events\interactions.py events\visit_rules.py events\exit_watcher.py recording\continuous.py recording\cases.py recording\review.py integrations\outbox.py integrations\telegram.py
 git status --short
 ```
 
@@ -265,19 +287,27 @@ O build depende do PyInstaller e das dependências instaladas no ambiente virtua
 **Licenciamento do codificador:** `imageio-ffmpeg` inclui um executável FFmpeg com `--enable-gpl --enable-version3` e `libx264`. A licença BSD do wrapper Python não cobre esse executável. Antes de distribuir comercialmente um pacote com ele, verifique os avisos, licenças e disponibilização do código-fonte correspondente conforme as [orientações do FFmpeg](https://ffmpeg.org/legal.html). Esta alteração ainda não foi validada em uma build comercial. Consulte [CODIFICADOR-H264.md](docs/desenvolvimento/CODIFICADOR-H264.md).
 
 ```powershell
-.\scripts\build-release.ps1 --name alpha-0.3.2
+.\scripts\build-release.ps1 --name alpha-0.4.0
 ```
 
-`--name` é obrigatório e recebe o identificador da versão. Por exemplo, `--name alpha-0.3.2` gera `dist/VigilAI-alpha-0.3.2.zip`, contendo o launcher `VigilAI-alpha-0.3.2.exe`. Se o parâmetro for omitido, o script encerra sem iniciar a build.
+`--name` é obrigatório e recebe o identificador da versão. Por exemplo, `--name alpha-0.4.0` gera em `dist/` o instalador `VigilAI-alpha-0.4.0-Setup.exe` e `VigilAI-alpha-0.4.0-SHA256SUMS.txt`, com o hash para conferir o arquivo entregue.
+
+Para versões de teste, use nomes que não se confundam com entregas, como `alpha-0.4.0-teste1`. A build executa os testes automatizados antes de empacotar e para se algum falhar. `--skip-tests` pula essa etapa; use só para diagnóstico.
+
+Durante a build, o terminal mostra cada etapa, o progresso e o tempo gasto. `--verbose` exibe ao vivo a saída completa dos testes, do PyInstaller e do Inno Setup. Em qualquer caso, a saída completa fica em `dist/VigilAI-<versão>-build.log`. Em caso de falha, o terminal mostra as últimas linhas da ferramenta que falhou. O mesmo script roda no GitHub Actions (`python scripts/build_release.py --name <versão>`), com a saída agrupada por etapa e um resumo no fim do job. Veja o modelo de workflow em [INSTALADOR.md](docs/desenvolvimento/INSTALADOR.md).
+
+O instalador exige o **Inno Setup 6** na máquina de build (`winget install JRSoftware.InnoSetup`, ou indique o `ISCC.exe` em `VIGILAI_ISCC`). O script do instalador fica em `installer/vigilai.iss`. A build baixa e verifica por SHA256 o MediaMTX e o WinSW, o executável que registra os serviços, e guarda os dois em `state/`.
+
+O núcleo e o configurador são gerados pelo PyInstaller no modo pasta (`--onedir`). Assim eles iniciam sem descompactar arquivos temporários. Cada pacote inclui `VERSION.json` com a versão, o commit e a indicação de alterações locais sem commit no momento da build.
 
 Cada build copia `config/config.template.yaml` para o pacote. Assim, o cliente sempre recebe uma instalação zerada, mesmo que o desenvolvedor tenha câmeras cadastradas no `config/config.yaml` local.
 
-O script mostra uma barra de progresso por etapas: geração do launcher, configurador, núcleo, cópia dos arquivos e compactação. O percentual é uma estimativa baseada nas fases informadas pelo PyInstaller; ele serve para acompanhar o andamento, enquanto o processo continua podendo demorar por causa do PyTorch, torchvision, OpenCV, YOLO e do modelo incluído.
+O script mostra uma barra de progresso por etapas. O percentual é uma estimativa baseada nas fases informadas pelo PyInstaller. O processo pode demorar por causa do PyTorch, torchvision, OpenCV, YOLO e do modelo incluído.
 
-Valide o ZIP em uma máquina limpa antes de enviá-lo ao sócio ou a um cliente. O manual `docs/cliente/LEIA-ME.txt` e as notas da atualização `docs/cliente/NOTAS-DA-VERSAO.txt` são incluídos na raiz do pacote. A build atualiza a versão exibida nos dois documentos de acordo com o valor informado em `--name`.
+Valide o instalador em uma máquina limpa antes de enviá-los ao sócio ou a um cliente. O manual `docs/cliente/LEIA-ME.txt` e as notas da atualização `docs/cliente/NOTAS-DA-VERSAO.txt` são incluídos na raiz do pacote. A build atualiza a versão exibida nos dois documentos de acordo com o valor informado em `--name`.
 
 Antes de gerar uma nova entrega, atualize `docs/cliente/NOTAS-DA-VERSAO.txt` com as mudanças, correções e limitações daquela versão. Esse arquivo é voltado ao cliente; não inclua detalhes internos, senhas, URLs ou informações de desenvolvimento.
 
 ## Próximos passos fora do Alpha
 
-Inferência em serviço/cloud, autenticação, criptografia de credenciais, atualização automática, execução como serviço do Windows, suporte robusto a múltiplos canais de NVR e validação das regras com vídeos reais devem ser planejados antes de uma versão Beta comercial.
+Inferência em serviço/cloud, autenticação, criptografia de credenciais, atualização automática e remota, assinatura de código do instalador, suporte robusto a múltiplos canais de NVR e validação das regras com vídeos reais devem ser planejados antes de uma versão Beta comercial.
