@@ -5,7 +5,7 @@ Este documento guarda os pontos discutidos para o primeiro piloto em minimercado
 ## Fluxo de negócio
 
 - Configurar áreas de Produtos, Totem e Saída nas câmeras que de fato cobrem esses lugares; registrar trechos sem cobertura e impedimentos físicos de visão.
-- Testar cada Porta direcional no melhor ângulo disponível com entradas, saídas, aproximação seguida de retorno e duas pessoas em sentidos opostos. Na aba **Ativação da loja**, salvar o checklist, confirmar o clipe de teste com o responsável pela revisão no Telegram e ativar a loja.
+- Testar cada Porta direcional no melhor ângulo disponível com entradas, saídas, aproximação seguida de retorno e duas pessoas em sentidos opostos. Na aba **Ativação da loja**, salvar o checklist (inclusive iluminação e placa de aviso), fazer as cenas de teste (3 pagas e 3 sem pagar, aprovadas sem caso nas pagas e com caso em pelo menos 2 das sem pagar), confirmar o clipe de teste com o responsável pela revisão no Telegram e ativar a loja. O número de cenas e o mínimo de casos ficam em `pilot.activation_scenes`. As cenas de ativação só comprovam a instalação; as 30 cenas encenadas da seção 12 continuam sendo o teste de aceitação do piloto.
 - Validar em gravações reais se pessoa, item genérico, retirada, transferência, devolução, possível ocultação e saída são reconhecidos nas condições do estabelecimento. O modelo atual não identifica SKU, pagamento ou furto com certeza.
 - Associar a mesma visita entre câmeras, marcando incerteza quando roupa, luz, ângulo ou oclusão impedem a associação; não fundir pessoas apenas por proximidade de tempo.
 - Guardar um clipe curto ao redor da saída que gerou o caso, com 15 segundos antes e 15 depois por padrão; registrar a sequência mais longa dos fatos no JSON. Validar se a redução de resolução ainda permite revisar os itens reais da loja. Não apresentar o clipe como gravação integral da visita.
@@ -17,7 +17,7 @@ Este documento guarda os pontos discutidos para o primeiro piloto em minimercado
 
 - Escolher a implantação (máquina local ou nuvem) e documentar como as câmeras entregam vídeo. O pacote Windows já inclui a ingestão RTMP local; validar conectividade e compatibilidade com os modelos reais. Na nuvem ainda são necessários endereço público, roteamento e transporte protegido.
 - Medir carga de CPU, memória, armazenamento, largura de banda, tempo de inferência e custo para o número de câmeras do piloto antes de definir limites comerciais.
-  O núcleo já registra CPU, memória, análises por segundo e tempo de análise por câmera, o histórico de quedas de câmera e o tempo entre a saída e a entrega no Telegram em `logs\metricas\` (ver "Métricas do piloto" no README). Armazenamento, largura de banda e custo ainda são medidos à parte.
+  O núcleo já registra CPU, memória, análises por segundo e tempo de análise por câmera, o histórico de quedas de câmera, o tempo entre a saída e a entrega no Telegram e, a cada hora, o espaço livre e o volume das gravações em `logs\metricas\` (ver "Métricas do piloto" no README). O volume das gravações no piloto indica o tamanho mínimo de disco do mini PC; a retenção apaga por prazo, não por falta de espaço. Largura de banda e custo ainda são medidos à parte.
 - Exercitar quedas de uma câmera, quedas simultâneas, reinício da máquina e retorno da rede; confirmar estados, reconexão, preservação de configurações e integridade das evidências.
 - Medir saúde do processo, atraso do stream, fila de alertas e espaço em disco. Validar a [política de retenção](../negocio/SECAO-8-RETENCAO.md) com o volume de gravação da loja, incluindo a limpeza após reinício e o bloqueio de envios que venceram durante uma queda de rede.
 - Validar autenticação e acesso ao painel, armazenamento de credenciais, publicação RTMP protegida quando houver internet, acesso às evidências e política de privacidade antes de instalar em cliente.
@@ -25,7 +25,17 @@ Este documento guarda os pontos discutidos para o primeiro piloto em minimercado
 
 ## Hardware do mini PC
 
-Antes de escolher o mini PC do piloto, rode `scripts/benchmark_detector.py` no modelo candidato (ou num equivalente) com o número de câmeras previsto, como descrito em "Benchmark do detector" no README. A meta é carga abaixo de 0,7 com o OpenVINO. Depois de instalado, confirme pelas métricas de desempenho (`logs\metricas`) com as câmeras reais.
+Antes de escolher o mini PC do piloto, rode `scripts/benchmark_detector.py` no modelo candidato (ou num equivalente) com o número de câmeras previsto, como descrito em "Benchmark do detector" no README. Use `--comparar` para medir também o PyTorch e confirmar que o OpenVINO INT8 é mais rápido nesse processador. A meta é carga abaixo de 0,7; o resultado informa quantas câmeras com gente cabem nela, com a regra de mão na bolsa. Depois de instalado, confirme pelas métricas de desempenho (`logs\metricas`) com as câmeras reais.
+
+## Teste da regra em vídeos
+
+`scripts/testar_mao_na_bolsa.py` roda a regra de mão na mochila/bolsa em vídeos gravados, pelo mesmo código do núcleo (pose, detector com rastreamento e regra), e mostra em quais vídeos ela disparou, em que segundo e o tempo por análise. O uso principal é conferir as cenas encenadas da seção 12.2 (meta: 70% das retiradas sem pagamento detectadas): grave as cenas na loja, separe em pastas `furto` e `normal` e rode:
+
+```powershell
+.\venv\Scripts\python.exe scripts\testar_mao_na_bolsa.py C:\cenas --fps 5 --objetos-fps 2.5
+```
+
+Sem áreas desenhadas, o script não exige a passagem pela área Produtos, então pode disparar um pouco mais que o núcleo. Pastas com nome `furto`/`Shoplifting` e `normal` entram no resumo de acertos.
 
 ## Relatório do piloto
 
@@ -41,6 +51,7 @@ Antes de escolher o mini PC do piloto, rode `scripts/benchmark_detector.py` no m
 | Tempo entre a saída do cliente e o clipe no Telegram (média, mediana, pior caso) | ≤ 2 min | Linhas `delivery` das métricas |
 | Disponibilidade do núcleo e de cada câmera no horário da loja | ≥ 98% | Linhas `camera_outage`, `core_started`, `core_stopped` e `cameras`, mais as quedas em andamento de `state/camera_health.json` |
 | CPU do computador em intervalos de 5 minutos | < 70% (seção 9.1) | Linhas `performance` |
+| Espaço livre do disco (menor valor e horas abaixo de 15%) e volume das gravações | — | Linhas `disk` |
 
 Regras de cálculo:
 - Uma câmera só conta a partir do momento em que foi cadastrada no núcleo. Quando o núcleo está parado, todas as câmeras contam como sem imagem.

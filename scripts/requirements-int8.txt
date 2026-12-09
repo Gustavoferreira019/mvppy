@@ -1,0 +1,19 @@
+# Ferramenta da Intel (NNCF) que gera os modelos INT8 na build. Não entra no
+# instalador nem no ambiente do projeto: scripts/exportar_openvino.py a instala
+# com --no-deps em state/ e a coloca depois do venv no sys.path, então numpy,
+# psutil, networkx, packaging e pyparsing vêm do requirements.txt.
+nncf==3.5.0
+cloudpickle==3.1.3
+joblib==1.6.0
+markdown-it-py==4.3.0
+mdurl==0.1.2
+narwhals==2.31.0
+ninja==1.13.2
+openvino-telemetry==2026.5.1
+pydot==4.0.1
+Pygments==2.21.0
+rich==15.0.0
+safetensors==0.8.0
+scikit-learn==1.9.1
+scipy==1.18.1
+threadpoolctl==3.8.0

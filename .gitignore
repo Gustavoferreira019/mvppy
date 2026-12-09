@@ -45,5 +45,5 @@ tempCodeRunnerFile.py
 .DS_Store
 Thumbs.db
 
-# Modelo de detecção convertido para OpenVINO (gerado por scripts/exportar_openvino.py e pela build)
+# Modelos INT8 para OpenVINO (gerados por scripts/exportar_openvino.py e pela build)
 models/*_openvino_model/

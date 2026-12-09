@@ -26,9 +26,24 @@ pilot:
   product_classes: [bottle, cup, laptop, cell phone]
   minimum_checkout_seconds: 15
   exit_absence_seconds: 3
+  # Cenas de teste da ativação da loja (seção 9): cenas com pagamento, que não
+  # podem abrir caso, cenas sem pagamento e quantas destas precisam abrir caso.
+  activation_scenes:
+    paid: 3
+    unpaid: 3
+    min_unpaid_cases: 2
   segment_seconds: 10
   retention_seconds: 900
   evidence_clip_seconds: 30
+  hand_in_bag:
+    enabled: true
+    pose_model_path: models/yolov8n-pose.pt
+    object_detection_fps: 2.5
+    bag_confidence: 0.35
+    min_observations: 2
+    window_seconds: 10
+    products_zone_seconds: 60
+    require_products_zone: true
   case_retention_days:
     default: 30
     false_alarm: 7
@@ -45,6 +60,9 @@ pilot:
     token_env: VIGILAI_TELEGRAM_BOT_TOKEN
 performance:
   inference_fps: 5
+  idle_inference_fps: 1
+  idle_after_seconds: 5
+  motion_wakeup: true
   display_fps: 20
   display_size: [640, 360]
   camera_timeout_seconds: 5

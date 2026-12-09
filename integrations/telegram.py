@@ -40,6 +40,7 @@ REASON_LABELS = {
     "tempo_no_totem_curto": "tempo observado no Totem abaixo do limite configurado",
     "tempo_no_caixa_curto": "tempo observado no Totem abaixo do limite configurado",
     "possivel_ocultacao": "possível ocultação de item",
+    "mao_na_bolsa": "mão levada à mochila ou bolsa antes do Totem",
     "associacao_incerta": "associação entre pessoa, item ou câmeras incerta",
 }
 

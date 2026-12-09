@@ -1,15 +1,21 @@
-"""Benchmark do detector: compara PyTorch e OpenVINO nesta máquina.
+"""Benchmark do detector e do pose nesta máquina.
 
-Objetivo: confirmar no computador da loja (ou num equivalente) qual motor deixa
-o núcleo mais leve e se as câmeras previstas cabem na meta de CPU da seção 9.1
-(carga abaixo de 0,7). Mede o mesmo caminho do núcleo: Detector.detect, com o
-rastreamento, nas classes da configuração.
+Usa o motor do núcleo (OpenVINO INT8 na CPU, com o PyTorch como reserva);
+--comparar mede também o PyTorch, para confirmar a escolha no mini PC.
+
+Objetivo: confirmar no computador da loja (ou num equivalente) quantas câmeras
+cabem na meta de CPU da seção 9.1 (carga abaixo de 0,7). Mede o mesmo caminho
+do núcleo: Detector.detect com o rastreamento, nas classes da configuração, e
+o modelo de pose da regra de mão na mochila/bolsa (pose a cada análise, objetos
+com menos frequência).
 
     python scripts/benchmark_detector.py
     python scripts/benchmark_detector.py --video clipe.mp4 --cameras 4 --fps 5 --cpus 4
+    python scripts/benchmark_detector.py --comparar --cpus 4
 
-O conteúdo da imagem muda pouco o tempo de inferência; sem --video, o script
-usa um clipe de events/clips ou, se não houver, quadros sintéticos.
+As chamadas têm uma pausa entre si, como no núcleo (que analisa poucas vezes
+por segundo); chamadas seguidas sem pausa podem dar números melhores que o uso
+real (foi assim que um teste antigo superestimou o OpenVINO). Sem --video, o script usa um clipe de events/clips ou quadros sintéticos.
 """
 
 import argparse
@@ -25,6 +31,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 TARGET_LOAD = 0.7
+PAUSE_SECONDS = 0.1
 DEFAULT_CLASSES = ["person", "backpack", "handbag", "suitcase", "bottle", "cup", "laptop", "cell phone"]
 
 
@@ -61,28 +68,35 @@ def load_frames(video, count, size=(1280, 720)):
     return frames, str(source)
 
 
-def measure(backend, frames, model, imgsz, confidence, classes, warmup=3):
-    from detector.detector import Detector
-
-    started = time.perf_counter()
-    detector = Detector(str(model), confidence, imgsz, classes, backend=backend)
-    load_seconds = time.perf_counter() - started
-    if detector.backend != backend:
-        return {"available": False, "reason": f"modelo {backend} indisponível (usou {detector.backend})"}
+def timings(function, frames, warmup=3, pause=PAUSE_SECONDS):
     for frame in frames[:warmup]:
-        detector.detect(frame, camera_id="aquecimento")
+        function(frame)
     times = []
     for frame in frames:
+        if pause:
+            time.sleep(pause)
         begin = time.perf_counter()
-        detector.detect(frame, camera_id="benchmark")
+        function(frame)
         times.append(time.perf_counter() - begin)
     times.sort()
-    return {
-        "available": True,
-        "load_seconds": round(load_seconds, 2),
-        "median_ms": round(1000 * statistics.median(times), 1),
-        "p95_ms": round(1000 * times[min(len(times) - 1, int(0.95 * len(times)))], 1),
-    }
+    return (round(1000 * statistics.median(times), 1),
+            round(1000 * times[min(len(times) - 1, int(0.95 * len(times)))], 1))
+
+
+def measure(frames, model, imgsz, confidence, classes, pose_model=None, warmup=3, pause=PAUSE_SECONDS,
+            backend=None):
+    from detector.detector import Detector
+
+    detector = Detector(str(model), confidence, imgsz, classes, backend=backend)
+    result = {"backend": detector.backend}
+    result["median_ms"], result["p95_ms"] = timings(
+        lambda frame: detector.detect(frame, camera_id="benchmark"), frames, warmup, pause)
+    if pose_model is not None and Path(pose_model).is_file():
+        from detector.pose import PoseEstimator
+
+        pose = PoseEstimator(str(pose_model), confidence, imgsz, backend=backend)
+        result["pose_median_ms"], result["pose_p95_ms"] = timings(pose.estimate, frames, warmup, pause)
+    return result
 
 
 def load_factor(median_ms, cameras, fps):
@@ -90,30 +104,44 @@ def load_factor(median_ms, cameras, fps):
     return round(cameras * fps * median_ms / 1000, 2)
 
 
-def verdict(results, cameras, fps):
-    available = {name: item for name, item in results.items() if item.get("available")}
-    if not available:
-        return "Nenhum motor pôde ser medido."
-    best = min(available, key=lambda name: available[name]["median_ms"])
-    label = {"openvino": "OpenVINO", "pytorch": "PyTorch"}
-    lines = []
-    if len(available) == 2:
-        other = "pytorch" if best == "openvino" else "openvino"
-        ratio = available[other]["median_ms"] / max(available[best]["median_ms"], 1e-6)
-        lines.append(f"{label[best]} foi {ratio:.1f}x mais rápido que {label[other]} nesta máquina.")
-        lines.append("O padrão (OpenVINO) está correto aqui." if best == "openvino" else
-                     "Nesta máquina o PyTorch foi melhor: defina VIGILAI_DETECTOR_BACKEND=pytorch no vigilai.env.")
-    load = load_factor(available[best]["median_ms"], cameras, fps)
+def pilot_load(item, cameras, fps, object_fps):
+    """Load with the hand-in-bag rule: pose on every analysis, objects at object_fps."""
+    return round(cameras * (fps * item["pose_median_ms"] + object_fps * item["median_ms"]) / 1000, 2)
+
+
+def describe(load, label):
     if load <= TARGET_LOAD:
-        lines.append(f"Com {cameras} câmera(s) a {fps:g} análises/s, a carga estimada é {load:.2f}: dentro da meta de {TARGET_LOAD}.")
-    elif load <= 1.0:
-        lines.append(f"Com {cameras} câmera(s) a {fps:g} análises/s, a carga estimada é {load:.2f}: "
-                     f"cabe, mas acima da meta de {TARGET_LOAD}.")
-    else:
-        possible = max(available[best]["median_ms"], 1e-6)
-        lines.append(f"Com {cameras} câmera(s) a {fps:g} análises/s, a carga estimada é {load:.2f}: não dá conta. "
-                     f"No máximo {1000 * TARGET_LOAD / possible:.1f} análises/s no total dentro da meta.")
+        return f"{label}: carga {load:.2f}, dentro da meta de {TARGET_LOAD}."
+    if load <= 1.0:
+        return f"{label}: carga {load:.2f}, cabe, mas acima da meta de {TARGET_LOAD}."
+    return f"{label}: carga {load:.2f}, não dá conta com gente em todas as câmeras ao mesmo tempo."
+
+
+def verdict(result, cameras, fps, object_fps=2.5):
+    lines = [describe(load_factor(result["median_ms"], cameras, fps), "Só o detector")]
+    if "pose_median_ms" in result:
+        lines.append(describe(pilot_load(result, cameras, fps, object_fps),
+                              f"Com a regra de mão na bolsa (pose a {fps:g}/s, objetos a {object_fps:g}/s)"))
+        per_camera = fps * result["pose_median_ms"] + object_fps * result["median_ms"]
+        lines.append(f"Dentro da meta cabem cerca de {1000 * TARGET_LOAD / max(per_camera, 1e-6):.1f} câmera(s) "
+                     "com gente o tempo todo. Câmeras sem ninguém são analisadas 1 vez por segundo, "
+                     "então a carga média real fica menor; confirme pelas métricas de desempenho.")
     return "\n".join(lines)
+
+
+ENGINE_NAMES = {"openvino": "OpenVINO INT8 na CPU", "pytorch": "PyTorch"}
+
+
+def comparison(results):
+    """One line comparing the engines, when both were measured."""
+    by_backend = {item["backend"]: item for item in results}
+    if set(by_backend) != {"openvino", "pytorch"}:
+        return ""
+    fast, slow = by_backend["openvino"]["median_ms"], by_backend["pytorch"]["median_ms"]
+    if fast <= slow:
+        return f"O OpenVINO INT8 foi {slow / max(fast, 1e-6):.1f}x mais rápido que o PyTorch nesta máquina."
+    return (f"O PyTorch foi {fast / max(slow, 1e-6):.1f}x mais rápido que o OpenVINO INT8 nesta máquina: "
+            "defina VIGILAI_DETECTOR_BACKEND=pytorch no vigilai.env.")
 
 
 def format_report(report):
@@ -121,33 +149,39 @@ def format_report(report):
         "VIGIL.AI — Benchmark do detector",
         f"Processador: {report['cpu']} · {report['cpus_used']} processador(es) lógico(s) em uso",
         f"Quadros: {report['frames']} de {report['source']} · imgsz {report['imgsz']}",
-        "",
-        f"{'Motor':<10}{'mediana':>10}{'p95':>10}{'carga ' + str(report['cameras']) + ' câm. a ' + format(report['fps'], 'g') + '/s':>24}",
+        f"Cargas para {report['cameras']} câmera(s) a {report['fps']:g} análises/s, com gente o tempo todo.",
+        "Carga = segundos de processamento por segundo de vídeo; 1,0 ocupa todo o tempo do núcleo.",
+        "Não inclui decodificação, gravação nem reidentificação: a carga real é um pouco maior.",
     ]
-    for name, label in (("pytorch", "PyTorch"), ("openvino", "OpenVINO")):
-        item = report["results"][name]
-        if not item.get("available"):
-            rows.append(f"{label:<10}  {item['reason']}")
-            continue
-        rows.append(f"{label:<10}{item['median_ms']:>8.1f} ms{item['p95_ms']:>7.1f} ms"
-                    f"{load_factor(item['median_ms'], report['cameras'], report['fps']):>24.2f}")
-    rows += ["", "Carga = segundos de processamento por segundo de vídeo; 1,0 ocupa todo o tempo do núcleo.",
-             "Não inclui decodificação, gravação nem reidentificação: a carga real é um pouco maior.",
-             "", report["verdict"]]
+    for result in report["results"]:
+        rows += ["", f"== {ENGINE_NAMES.get(result['backend'], result['backend'])}",
+                 f"Detector: mediana {result['median_ms']:.1f} ms · p95 {result['p95_ms']:.1f} ms"]
+        if "pose_median_ms" in result:
+            rows.append(f"Pose:     mediana {result['pose_median_ms']:.1f} ms · p95 {result['pose_p95_ms']:.1f} ms")
+        rows.append(result["verdict"])
+    line = comparison(report["results"])
+    if line:
+        rows += ["", line]
     return "\n".join(rows) + "\n"
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Compara PyTorch e OpenVINO no detector do VIGIL.AI.")
+    parser = argparse.ArgumentParser(description="Mede o detector e o pose do VIGIL.AI nesta máquina.")
     parser.add_argument("--video", type=Path, help="Vídeo de onde tirar os quadros.")
     parser.add_argument("--quadros", type=int, default=40)
     parser.add_argument("--modelo", type=Path, default=ROOT / "models" / "yolov8n.pt")
+    parser.add_argument("--pose", type=Path, default=ROOT / "models" / "yolov8n-pose.pt",
+                        help="Modelo de pose da regra de mão na bolsa (ignorado se não existir).")
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--confianca", type=float, default=0.5)
     parser.add_argument("--cameras", type=int, default=4)
     parser.add_argument("--fps", type=float, default=5.0, help="Análises por segundo por câmera.")
+    parser.add_argument("--objetos-fps", type=float, default=2.5,
+                        help="Análises/s do detector de objetos com a regra de mão na bolsa.")
     parser.add_argument("--cpus", type=int, help="Limita aos primeiros N processadores lógicos, "
                                                   "para simular um computador menor.")
+    parser.add_argument("--comparar", action="store_true",
+                        help="Mede também o PyTorch, além do motor padrão (OpenVINO INT8).")
     parser.add_argument("--json", type=Path, help="Também grava o resultado em JSON.")
     args = parser.parse_args(argv)
 
@@ -161,11 +195,17 @@ def main(argv=None):
         cpus_used = args.cpus
 
     frames, source = load_frames(args.video, args.quadros)
-    results = {backend: measure(backend, frames, args.modelo, args.imgsz, args.confianca, DEFAULT_CLASSES)
-               for backend in ("pytorch", "openvino")}
+    results = []
+    for backend in ([None, "pytorch"] if args.comparar else [None]):
+        result = measure(frames, args.modelo, args.imgsz, args.confianca, DEFAULT_CLASSES, pose_model=args.pose,
+                         backend=backend)
+        if any(item["backend"] == result["backend"] for item in results):
+            continue  # the default fell back to PyTorch: nothing else to compare
+        result["verdict"] = verdict(result, args.cameras, args.fps, args.objetos_fps)
+        results.append(result)
     report = {"cpu": cpu_name(), "cpus_used": cpus_used, "frames": len(frames), "source": source,
-              "imgsz": args.imgsz, "cameras": args.cameras, "fps": args.fps, "results": results,
-              "verdict": verdict(results, args.cameras, args.fps)}
+              "imgsz": args.imgsz, "cameras": args.cameras, "fps": args.fps, "object_fps": args.objetos_fps,
+              "results": results}
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     sys.stdout.write(format_report(report))

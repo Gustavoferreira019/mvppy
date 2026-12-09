@@ -133,6 +133,26 @@ class PilotReportTests(unittest.TestCase):
         self.assertIn("META NÃO ATINGIDA", text)
         self.assertIn("Clipe: 2 entregue(s)", text)
 
+    def test_disk_summary(self):
+        gb = 1024 ** 3
+        self.metrics(
+            {"ts": at(1, 10), "kind": "disk", "free_bytes": 100 * gb, "total_bytes": 250 * gb, "recordings_bytes": 2 * gb},
+            {"ts": at(1, 11), "kind": "disk", "free_bytes": 30 * gb, "total_bytes": 250 * gb, "recordings_bytes": 9 * gb},
+            {"ts": at(2, 10), "kind": "disk", "free_bytes": 90 * gb, "total_bytes": 250 * gb, "recordings_bytes": 5 * gb},
+        )
+        disk = self.build(now=at(3, 0))["disk"]
+        self.assertEqual((3, 90 * gb, 30 * gb, 1, 5 * gb, 9 * gb),
+                         (disk["samples"], disk["free_bytes_last"], disk["free_bytes_lowest"],
+                          disk["hours_below_15"], disk["recordings_bytes_last"], disk["recordings_bytes_max"]))
+        self.assertAlmostEqual(12.0, disk["free_percent_lowest"])
+        text = report.format_report(self.build(now=at(3, 0)))
+        self.assertIn("menor espaço livre 30.0 GB (12.0%)", text)
+        self.assertIn("Gravações do VIGIL.AI: 5.0 GB no fim", text)
+
+    def test_disk_without_samples(self):
+        self.assertIn("ESPAÇO EM DISCO", report.format_report(self.build(now=at(3, 0))))
+        self.assertEqual(0, self.build(now=at(3, 0))["disk"]["samples"])
+
     def test_overnight_and_full_day_hours(self):
         self.assertEqual((0, 0), report.parse_hours("00:00-00:00"))
         windows = report.business_windows(date(2027, 1, 1), date(2027, 1, 1), report.parse_hours("22:00-02:00"),

@@ -299,6 +299,30 @@ def cpu_summary(records, start, end):
     }
 
 
+def disk_summary(records, start, end):
+    """Free space and recordings size from the hourly ``disk`` metrics."""
+    samples = sorted((record for record in records
+                      if record.get("kind") == "disk" and start <= record["ts"] < end
+                      and isinstance(record.get("free_bytes"), (int, float))
+                      and isinstance(record.get("total_bytes"), (int, float)) and record["total_bytes"] > 0),
+                     key=lambda record: record["ts"])
+    if not samples:
+        return {"samples": 0}
+    lowest = min(samples, key=lambda record: record["free_bytes"] / record["total_bytes"])
+    recordings = [record["recordings_bytes"] for record in samples
+                  if isinstance(record.get("recordings_bytes"), (int, float))]
+    return {
+        "samples": len(samples),
+        "total_bytes": samples[-1]["total_bytes"],
+        "free_bytes_last": samples[-1]["free_bytes"],
+        "free_bytes_lowest": lowest["free_bytes"],
+        "free_percent_lowest": 100 * lowest["free_bytes"] / lowest["total_bytes"],
+        "hours_below_15": sum(record["free_bytes"] / record["total_bytes"] < 0.15 for record in samples),
+        "recordings_bytes_last": recordings[-1] if recordings else None,
+        "recordings_bytes_max": max(recordings) if recordings else None,
+    }
+
+
 def case_summary(cases, start, end, days, now):
     selected = [case for case in cases if start <= case["ended_at"] < end]
     review = [case for case in selected if case["severity"] != "attention"]
@@ -354,6 +378,7 @@ def build_report(data_dir, first_day, last_day, hours, *, cases_dir=None, now=No
         "delivery": delivery_summary(records, start, end),
         "availability": availability(records, sessions, windows, open_outages, now),
         "cpu": cpu_summary(records, start, end),
+        "disk": disk_summary(records, start, end),
     }
 
 
@@ -374,6 +399,10 @@ def _seconds(value):
 
 def _percent(value):
     return "-" if value is None else f"{100 * value:.1f}%"
+
+
+def _gigabytes(value):
+    return "-" if value is None else f"{value / 1024 ** 3:.1f} GB"
 
 
 def format_report(report):
@@ -440,6 +469,18 @@ def format_report(report):
             f"{cpu['windows_over_target']} de {cpu['samples']} intervalos de 5 min acima de 70% · "
             f"{_verdict(cpu['system_highest_5min'], TARGET_CPU_PERCENT, False)}",
             f"  Parcela média do VIGIL.AI: {cpu['vigil_average']:.1f}%" if cpu["vigil_average"] is not None else "",
+        ]
+    disk = report.get("disk") or {"samples": 0}
+    lines += ["", "ESPAÇO EM DISCO DAS GRAVAÇÕES (medido a cada hora)"]
+    if not disk["samples"]:
+        lines.append("  Sem medições no período.")
+    else:
+        lines += [
+            f"  Disco de {_gigabytes(disk['total_bytes'])} · livre no fim {_gigabytes(disk['free_bytes_last'])} · "
+            f"menor espaço livre {_gigabytes(disk['free_bytes_lowest'])} ({disk['free_percent_lowest']:.1f}%) · "
+            f"{disk['hours_below_15']} de {disk['samples']} medições abaixo de 15% livre",
+            f"  Gravações do VIGIL.AI: {_gigabytes(disk['recordings_bytes_last'])} no fim · "
+            f"maior volume {_gigabytes(disk['recordings_bytes_max'])} (a retenção apaga por prazo, não por espaço)",
         ]
     lines += [
         "",

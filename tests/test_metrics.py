@@ -9,7 +9,8 @@ from uuid import uuid4
 
 from capture.health import CameraHealthMonitor
 from integrations.telegram import EVENT_AT_KEY, TelegramNotifier
-from observability.metrics import MetricsLog, PerformanceTracker, PerformanceWindow, ResourceMonitor
+from observability.metrics import (MetricsLog, PerformanceTracker, PerformanceWindow, ResourceMonitor,
+                                  disk_snapshot)
 
 
 class MetricsLogTests(unittest.TestCase):
@@ -75,6 +76,19 @@ class PerformanceTests(unittest.TestCase):
                     "system_memory_percent", "capture_processes"):
             self.assertIn(key, snapshot)
         self.assertGreater(snapshot["total_memory_bytes"], 0)
+
+
+class DiskSnapshotTests(unittest.TestCase):
+    def test_counts_recordings_and_reads_the_disk(self):
+        root = Path(__file__).parent / f"_disco_{uuid4().hex}"
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        (root / "cases" / "C-1").mkdir(parents=True)
+        (root / "cases" / "C-1" / "evidencia.mp4").write_bytes(b"x" * 1000)
+        (root / "buffer.mp4").write_bytes(b"y" * 500)
+        snapshot = disk_snapshot(root)
+        self.assertEqual(1500, snapshot["recordings_bytes"])
+        self.assertGreater(snapshot["free_bytes"], 0)
+        self.assertGreaterEqual(snapshot["total_bytes"], snapshot["free_bytes"])
 
 
 class CameraOutageHistoryTests(unittest.TestCase):

@@ -2,13 +2,15 @@
 
 O instalador `VigilAI-<versão>-Setup.exe` é gerado por `.\scripts\build-release.ps1 --name <versão>` a partir de `installer/vigilai.iss`. A build exige o Inno Setup 6 na máquina (`winget install JRSoftware.InnoSetup`).
 
+O instalador permite 4 câmeras ativas. `--cameras N` gera um instalador para um plano com outro limite, gravado em `VERSION.json` (ver "Câmeras por plano" no README).
+
 ## Etapas e logs da build
 
 A build executa, nesta ordem:
 
 1. testes automatizados (omitidos com `--skip-tests`);
 2. download ou verificação por SHA256 do MediaMTX e do WinSW, guardados em `state/`;
-3. conversão do modelo de detecção para OpenVINO (`scripts/exportar_openvino.py`), incluída em `core\models\` do instalador;
+3. modelos de detecção e de pose quantizados para OpenVINO INT8 (`scripts/exportar_openvino.py`), incluídos em `core\models\` do instalador. Na primeira vez, baixa as imagens de calibração (COCO128, conferido por SHA256) e instala a ferramenta de quantização em `state/`;
 4. painel com PyInstaller;
 5. núcleo com PyInstaller;
 6. instalador com o Inno Setup;
@@ -102,7 +104,7 @@ VIGILAI_HUB_INSTALLATION_ID=...
 VIGILAI_HUB_INSTALLATION_KEY=...
 ```
 
-O mesmo arquivo aceita `VIGILAI_DETECTOR_BACKEND=pytorch`, que troca o motor do detector, padrão OpenVINO; o motivo e o motor em uso aparecem no `core-*.log`. Somente nomes `VIGILAI_*` são aceitos, e variáveis do sistema têm prioridade. Depois de alterar, reinicie os serviços (`Restart-Service VigilAIConfig, VigilAICore` em um PowerShell de administrador).
+O mesmo arquivo aceita `VIGILAI_DETECTOR_BACKEND=pytorch`, que troca o motor do detector e do pose (padrão: OpenVINO INT8 na CPU); o motor em uso e o motivo de uma troca aparecem no `core-*.log`. Somente nomes `VIGILAI_*` são aceitos, e variáveis do sistema têm prioridade. Depois de alterar, reinicie os serviços (`Restart-Service VigilAIConfig, VigilAICore` em um PowerShell de administrador).
 
 ## Linha de comando
 

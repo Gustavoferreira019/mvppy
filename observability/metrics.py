@@ -8,8 +8,10 @@ sent to support as they are.
 from datetime import date, datetime, timedelta
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 
@@ -21,6 +23,29 @@ except ImportError:  # pragma: no cover - psutil is a declared dependency
 
 LOGGER = logging.getLogger("vigilai.metrics")
 METRICS_RETENTION_DAYS = 90
+
+
+def directory_size(path):
+    """Bytes used by the files under ``path``; unreadable entries are skipped."""
+    total = 0
+    for root, _directories, files in os.walk(path, onerror=lambda error: None):
+        for name in files:
+            try:
+                total += os.stat(os.path.join(root, name), follow_symlinks=False).st_size
+            except OSError:
+                continue
+    return total
+
+
+def disk_snapshot(recordings_dir):
+    """Free and total space of the recordings' disk and what the recordings use.
+
+    Retention deletes by age only (recording/retention.py), never for lack of
+    space; the pilot uses this to size the mini PC's disk.
+    """
+    usage = shutil.disk_usage(recordings_dir)
+    return {"free_bytes": usage.free, "total_bytes": usage.total,
+            "recordings_bytes": directory_size(recordings_dir)}
 
 
 class MetricsLog:

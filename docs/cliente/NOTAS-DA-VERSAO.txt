@@ -1,9 +1,31 @@
 VIGIL.AI — NOTAS DA VERSÃO
-Versão Alpha 0.4.1
+Versão Alpha 0.5.0
 
-O QUE MUDOU DESDE A 0.3.3
+O QUE MUDOU NA 0.5.0
 
-A 0.4.0 não chegou a ser distribuída; seu conteúdo faz parte desta versão.
+MÃO NA MOCHILA OU BOLSA
+
+- O VIGIL.AI passa a observar o gesto de levar a mão à mochila ou bolsa perto das prateleiras. Como a maioria dos produtos de um minimercado não é reconhecida pela imagem, o gesto conta como um item não identificado.
+- Sem passagem pelo Totem depois do gesto, a ocorrência é Revisar, com o indício "mão levada à mochila ou bolsa antes do Totem". Com passagem pelo Totem, fica em Atenção. Guardar as compras depois de pagar não gera ocorrência.
+- É um indício para revisão: pegar o celular ou a carteira na bolsa também pode aparecer.
+
+DESEMPENHO
+
+- Câmeras sem ninguém na imagem passam a ser analisadas 1 vez por segundo, em vez de 5. Um movimento ou a chegada de uma pessoa volta a análise ao normal na hora. Isso libera o computador para a análise de gesto nas câmeras com gente.
+- A detecção passou a usar uma versão compactada (quantizada) dos modelos, que analisa cada imagem cerca de 2 vezes mais rápido no processador, sem perder detecções nos testes. Ela substitui o motor da 0.4.1, que parecia mais rápido num teste, mas no uso contínuo deixava a análise mais lenta em computadores com vídeo integrado.
+
+ATIVAÇÃO E PLANO
+
+- A ativação passa a exigir as cenas de teste: o instalador encena 3 compras pagas no Totem e 3 saídas sem pagar, e o sistema mostra o resultado de cada saída sem enviar alertas. A loja só é ativada se nenhuma compra paga abrir caso e pelo menos 2 das 3 saídas sem pagar abrirem. O checklist também passa a pedir a confirmação da iluminação e da placa de aviso de monitoramento. Lojas já ativadas continuam ativas.
+- O plano padrão permite até 4 câmeras ativas. O painel não ativa uma câmera além desse número. Para mais câmeras, fale com o suporte.
+
+DIAGNÓSTICO
+
+- O VIGIL.AI passa a registrar em logs\metricas, a cada hora, o espaço livre do disco e quanto as gravações ocupam.
+
+O QUE MUDOU NA 0.4.1, DESDE A 0.3.3
+
+A 0.4.0 não chegou a ser distribuída; seu conteúdo faz parte da 0.4.1.
 
 INSTALAÇÃO
 
@@ -42,10 +64,6 @@ RETENÇÃO
 - O painel informa a data de remoção e bloqueia a exportação de casos vencidos.
 - Incidentes comuns por área passam a ser removidos 7 dias após a gravação.
 - Casos gravados por versões anteriores mantêm a política antiga até o técnico confirmar a migração.
-
-DESEMPENHO
-
-- A detecção de pessoas e objetos passou a usar o OpenVINO, otimizado para processadores Intel. Num teste que simula um computador simples, a análise ficou cerca de 1,8 vez mais rápida, o que permite acompanhar 4 câmeras com folga. O que o sistema detecta não muda.
 
 DIAGNÓSTICO
 

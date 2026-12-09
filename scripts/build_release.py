@@ -237,11 +237,23 @@ def parser() -> argparse.ArgumentParser:
         required=True,
         help="identificador obrigatório da versão",
     )
+    result.add_argument("--cameras", type=camera_count, default=4,
+                        help="câmeras ativas permitidas pelo plano (padrão: 4)")
     result.add_argument("--skip-tests", action="store_true",
                         help="não executa os testes automatizados antes da build")
     result.add_argument("--verbose", action="store_true",
                         help="mostra a saída completa das ferramentas (sempre ativo no GitHub Actions)")
     return result
+
+
+def camera_count(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if not 1 <= value <= 64:
+        raise argparse.ArgumentTypeError("informe de 1 a 64 câmeras")
+    return value
 
 
 def numeric_version(name: str) -> str:
@@ -266,10 +278,14 @@ def git_output(*args: str) -> str:
         return ""
 
 
-def build_metadata(name: str) -> dict:
-    """Record which code produced the package, including uncommitted work."""
+def build_metadata(name: str, cameras: int = 4) -> dict:
+    """Record which code produced the package, including uncommitted work.
+
+    ``camera_limit`` is the plan read by licensing.py in the installed program.
+    """
     return {
         "version": name,
+        "camera_limit": cameras,
         "commit": git_output("rev-parse", "HEAD") or None,
         "local_changes": bool(git_output("status", "--porcelain")),
         "built_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -338,7 +354,7 @@ def versioned_document(source: Path, build_name: str) -> str:
 
 
 def stage_program(target: Path, configurator: Path, core: Path, receiver_binary: Path,
-                  winsw: tuple[Path, Path], metadata: dict, openvino_model: Path | None = None) -> None:
+                  winsw: tuple[Path, Path], metadata: dict, int8_models: tuple[Path, ...] = ()) -> None:
     """Lay out what the installer copies to Program Files."""
     shutil.copytree(configurator, target / "configurator")
     shutil.copytree(core, target / "core")
@@ -347,13 +363,13 @@ def stage_program(target: Path, configurator: Path, core: Path, receiver_binary:
                  target / "configurator" / "LICENSE-MediaMTX.txt")
     models = target / "core" / "models"
     models.mkdir()
-    for model in ("yolov8n.pt", "person-reidentification-retail-0287.xml",
+    for model in ("yolov8n.pt", "yolov8n-pose.pt", "person-reidentification-retail-0287.xml",
                   "person-reidentification-retail-0287.bin", "LICENSE-open-model-zoo.txt", "README.md"):
         shutil.copy2(ROOT / "models" / model, models / model)
-    if openvino_model is not None:
-        # Same weights converted for the default OpenVINO engine; without this
-        # folder the core falls back to PyTorch.
-        shutil.copytree(openvino_model, models / openvino_model.name)
+    for int8_model in int8_models:
+        # Quantized models for the default engine (OpenVINO INT8 on the CPU);
+        # without them the core falls back to PyTorch, about twice as slow.
+        shutil.copytree(int8_model, models / int8_model.name)
     # A build must always start clean. The developer's runtime
     # config/config.yaml can contain real cameras and credentials, so only the
     # empty template ships; the installer copies it to the data folder and the
@@ -379,6 +395,7 @@ def check_prerequisites() -> Path:
                          "ou use venv\\Scripts\\python.exe.")
     for required in (
         ROOT / "models" / "yolov8n.pt",
+        ROOT / "models" / "yolov8n-pose.pt",
         ROOT / "models" / "person-reidentification-retail-0287.xml",
         ROOT / "models" / "person-reidentification-retail-0287.bin",
         ROOT / "models" / "LICENSE-open-model-zoo.txt",
@@ -399,7 +416,7 @@ def check_prerequisites() -> Path:
 
 def run_build(args: argparse.Namespace, log: BuildLog) -> None:
     package_stem = f"VigilAI-{args.name}"
-    metadata = build_metadata(args.name)
+    metadata = build_metadata(args.name, args.cameras)
     total = 6 if args.skip_tests else 7
     step = 0
 
@@ -408,7 +425,7 @@ def run_build(args: argparse.Namespace, log: BuildLog) -> None:
         step += 1
         log.step(step, total, title)
 
-    log.info(f"VIGIL.AI {args.name} · commit {metadata['commit'] or 'desconhecido'}"
+    log.info(f"VIGIL.AI {args.name} · até {args.cameras} câmeras · commit {metadata['commit'] or 'desconhecido'}"
              + (" · com alterações locais" if metadata["local_changes"] else ""))
     iscc = check_prerequisites()
 
@@ -425,11 +442,13 @@ def run_build(args: argparse.Namespace, log: BuildLog) -> None:
 
     clean_work_directory()
     WORK.mkdir()
-    next_step("Modelo de detecção convertido para OpenVINO")
-    log.run([sys.executable, str(ROOT / "scripts" / "exportar_openvino.py"),
-             "--modelo", str(ROOT / "models" / "yolov8n.pt"), "--destino", str(WORK / "openvino")],
-            failure="A conversão do modelo para OpenVINO falhou")
-    openvino_model = WORK / "openvino" / "yolov8n_openvino_model"
+    next_step("Modelos de detecção e de pose quantizados (OpenVINO INT8)")
+    int8_models = []
+    for model in ("yolov8n", "yolov8n-pose"):
+        log.run([sys.executable, str(ROOT / "scripts" / "exportar_openvino.py"),
+                 "--modelo", str(ROOT / "models" / f"{model}.pt"), "--destino", str(WORK / "openvino")],
+                failure=f"A geração do modelo INT8 de {model} falhou")
+        int8_models.append(WORK / "openvino" / f"{model}_int8_openvino_model")
 
     next_step("Painel (VigilAI-Config) com PyInstaller")
     configurator = pyinstaller(log, "VigilAI-Config", "setup_server.py",
@@ -445,7 +464,7 @@ def run_build(args: argparse.Namespace, log: BuildLog) -> None:
 
     next_step("Instalador com o Inno Setup")
     staged = WORK / package_stem
-    stage_program(staged, configurator, core, receiver_binary, winsw, metadata, openvino_model)
+    stage_program(staged, configurator, core, receiver_binary, winsw, metadata, tuple(int8_models))
     installer_name = f"{package_stem}-Setup"
     log.run([str(iscc),
              f"/DAppVersion={args.name}", f"/DNumericVersion={numeric_version(args.name)}",

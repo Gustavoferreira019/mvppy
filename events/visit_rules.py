@@ -19,6 +19,7 @@ class ItemEpisode:
     checkout_last_seen: float | None = None
     checkout_seen: bool = False
     possible_concealment: bool = False
+    hand_in_bag: bool = False
     identity_uncertain: bool = False
     status: str = "held"
     facts: list[dict] = field(default_factory=list)
@@ -31,6 +32,9 @@ class VisitCaseEngine:
         self.minimum_checkout_seconds = float(minimum_checkout_seconds)
         self.max_checkout_sample_gap = float(max_checkout_sample_gap)
         self.items: dict[str, ItemEpisode] = {}
+        # Tempo no Totem por visita, com ou sem item, para saber se a mão na
+        # bolsa aconteceu depois de pagar (guardar as compras não é indício).
+        self.visit_checkout: dict[str, list] = {}
 
     def observe(self, fact):
         """Apply one fact and return a review case only when an exit qualifies."""
@@ -50,7 +54,14 @@ class VisitCaseEngine:
         if kind == "exit":
             return self._on_exit(visit_id, occurred_at, fact)
 
+        if kind == "hand_in_bag":
+            return self._on_hand_in_bag(visit_id, occurred_at, fact)
+
         if kind == "checkout_presence":
+            seconds, last_seen = self.visit_checkout.get(visit_id, (0.0, None))
+            if last_seen is not None and 0 < occurred_at - last_seen <= self.max_checkout_sample_gap:
+                seconds += occurred_at - last_seen
+            self.visit_checkout[visit_id] = [seconds, occurred_at]
             for item in self.items.values():
                 if item.owner_visit_id != visit_id or item.status != "held":
                     continue
@@ -66,6 +77,8 @@ class VisitCaseEngine:
             return None
 
         if kind == "checkout_leave":
+            if visit_id in self.visit_checkout:
+                self.visit_checkout[visit_id][1] = None
             for item in self.items.values():
                 if item.owner_visit_id == visit_id and item.status == "held":
                     item.checkout_last_seen = None
@@ -94,7 +107,28 @@ class VisitCaseEngine:
         item.facts.append(fact)
         return None
 
+    def _on_hand_in_bag(self, visit_id, occurred_at, fact):
+        """Open (or extend) an episode for an unidentified item put in a bag.
+
+        The generic detector cannot see most products, so the gesture stands in
+        for the item. A gesture after enough time at the Totem is someone
+        packing what they paid for and is ignored.
+        """
+        if self.visit_checkout.get(visit_id, (0.0, None))[0] >= self.minimum_checkout_seconds:
+            return None
+        episode = next((item for item in self.items.values()
+                        if item.hand_in_bag and item.owner_visit_id == visit_id and item.status == "held"), None)
+        if episode is None:
+            episode = ItemEpisode(f"I-{uuid4().hex[:12].upper()}", "item não identificado", visit_id, occurred_at)
+            episode.actors.add(visit_id)
+            episode.hand_in_bag = True
+            self.items[episode.item_id] = episode
+        episode.identity_uncertain |= fact.get("association_status") == "uncertain"
+        episode.facts.append({**fact, "item_id": episode.item_id})
+        return None
+
     def _on_exit(self, visit_id, occurred_at, fact):
+        self.visit_checkout.pop(visit_id, None)
         held = [
             item for item in self.items.values()
             if item.owner_visit_id == visit_id and item.status == "held"
@@ -111,6 +145,10 @@ class VisitCaseEngine:
                 reasons.append("tempo_no_totem_curto")
             if item.possible_concealment:
                 reasons.append("possivel_ocultacao")
+            if item.hand_in_bag:
+                # Alone it is Atenção; with no Totem passage the reason above
+                # (totem_nao_observado) makes the case Revisar.
+                reasons.append("mao_na_bolsa")
             if item.identity_uncertain or fact.get("association_status") == "uncertain":
                 reasons.append("associacao_incerta")
             item.status = "exited"
@@ -154,6 +192,7 @@ class VisitCaseEngine:
             "ended_at": occurred_at,
             "items": items,
             "facts": all_facts,
+            "hand_in_bag": any(item.hand_in_bag for item, _ in suspicious),
             "identity_uncertain": any(item.identity_uncertain for item, _ in suspicious) or any(
                 entry.get("association_status") == "uncertain" for entry in all_facts
             ),

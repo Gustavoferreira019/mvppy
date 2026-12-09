@@ -20,15 +20,18 @@ from capture.health import CameraHealthMonitor
 from capture.redaction import install_log_redaction, redact_text
 from config import load_config
 from detector.detector import Detector
+from detector.pose import PoseEstimator
+from detector.scheduling import AnalysisScheduler
 from events import EventEngine
 from events.exit_watcher import ExitWatcher
+from events.hand_in_bag import BAG_LABELS, HandInBagDetector
 from events.interactions import InteractionExtractor
 from events.visit_rules import VisitCaseEngine
 from integrations.telegram import TelegramNotifier
 from integrations.outbox import prune_cancelled_deliveries
 from integrations.telegram_hub_client import HubTelegramNotifier
 from integrations.activation_probe import local_database, proof
-from monitoring_activation import StoreActivation, direct_destination, hub_destination
+from monitoring_activation import StoreActivation, direct_destination, hub_destination, scene_outcome
 from recording import EventRecorder
 from recording.cases import CaseManager, parse_quiet_hours
 from recording.continuous import ContinuousRecorder
@@ -36,7 +39,8 @@ from recording.review import case_directory, cleanup_deleted_cases, prune_cases,
 from tracking import PersonEmbedder, VisitRegistry
 from ui.renderer import Renderer
 from observability.logging_setup import configure_logging
-from observability.metrics import MetricsLog, PerformanceTracker, ResourceMonitor
+from observability.metrics import MetricsLog, PerformanceTracker, ResourceMonitor, disk_snapshot
+from licensing import camera_limit
 from runtime_paths import live_frame_path, load_environment_file, resolve_data_dir
 
 
@@ -94,11 +98,23 @@ tracking_error = None
 interaction_extractor = None
 visit_case_engine = None
 exit_watcher = None
+# Regra de mão na mochila/bolsa: o pose fornece as pessoas com os pontos do
+# corpo e o detector de objetos roda com menos frequência (object_interval).
+pose_estimator = None
+pose_signature = None
+hand_in_bag_detector = None
+hand_in_bag_signature = None
+object_interval = 0.4
+last_object_run = {}
+scheduler = AnalysisScheduler()
 continuous_recorders = {}
 case_manager = None
 pilot_signature = None
 store_activation = StoreActivation(DATA_DIR)
 production_active = False
+# Activation scene test: the rules run and each exit's outcome is recorded for
+# the configurator, but no case is queued and no alert is sent.
+scene_testing = False
 last_heartbeat = 0.0
 last_case_flush = 0.0
 last_case_maintenance = float("-inf")
@@ -204,6 +220,7 @@ def write_runtime_status(running):
         "running": running,
         "timestamp": time.time(),
         "cameras": list(captures),
+        "camera_limit": CAMERA_LIMIT,
         "errors": capture_errors,
         "capture_states": capture_states,
         "camera_outages": camera_health.outages,
@@ -218,6 +235,7 @@ def write_runtime_status(running):
         "pilot_cases": {
             "available": visit_case_engine is not None,
             "store_active": running and production_active,
+            "scene_testing": running and scene_testing,
             "continuous_cameras": list(continuous_recorders),
             "telegram_deliveries": telegram_delivery_status(),
             "disk_free_bytes": recording_disk_free(),
@@ -364,7 +382,11 @@ def is_enabled(camera):
     return camera.get("enabled", True) not in (False, 0, "false", "0")
 
 
-def camera_configs_from(current_config):
+CAMERA_LIMIT = camera_limit()
+
+
+def camera_configs_from(current_config, *, warn=False):
+    """Active cameras, at most CAMERA_LIMIT (the plan), in registration order."""
     capture_config = current_config["capture"]
     # O núcleo só pode iniciar fontes explicitamente cadastradas. O campo
     # legado ``capture.source`` não cria uma câmera automaticamente.
@@ -379,6 +401,11 @@ def camera_configs_from(current_config):
             LOGGER.warning("Cadastro %r ignorado: apenas fontes RTSP e RTMP são aceitas", camera.get("name"))
             continue
         cameras.append(camera)
+    if len(cameras) > CAMERA_LIMIT:
+        if warn:
+            LOGGER.warning("O plano permite %d câmeras ativas; ignorando %s", CAMERA_LIMIT,
+                           ", ".join(str(camera.get("name")) for camera in cameras[CAMERA_LIMIT:]))
+        cameras = cameras[:CAMERA_LIMIT]
     return cameras
 
 
@@ -393,13 +420,14 @@ def reload_runtime(new_config):
     global visit_registry, tracking_signature, tracking_error
     global interaction_extractor, visit_case_engine, exit_watcher
     global continuous_recorders, case_manager, pilot_signature
+    global pose_estimator, pose_signature, hand_in_bag_detector, hand_in_bag_signature, object_interval
 
     new_detector_config = new_config.get("detector", {})
     detector.confidence = float(new_detector_config.get("confidence", detector.confidence))
     fallback_classes = new_detector_config.get("classes") or ["person"]
     capture_config = new_config.get("capture", {}) or {}
     connection_config = capture_config.get("connection", {}) or {}
-    camera_list = camera_configs_from(new_config)
+    camera_list = camera_configs_from(new_config, warn=True)
     tracking_config = new_config.get("tracking", {}) or {}
     tracking_path = Path(tracking_config.get("model_path", "models/person-reidentification-retail-0287.xml"))
     if not tracking_path.is_absolute():
@@ -459,6 +487,8 @@ def reload_runtime(new_config):
                 interaction_extractor.reset_camera(name)
             if exit_watcher is not None:
                 exit_watcher.reset_camera(name)
+            scheduler.reset(name)
+            last_object_run.pop(name, None)
             continuous = continuous_recorders.pop(name, None)
             if continuous is not None:
                 continuous.close()
@@ -515,6 +545,7 @@ def reload_runtime(new_config):
         interaction_extractor = None
         visit_case_engine = None
         exit_watcher = None
+        hand_in_bag_detector = None
         case_manager = None
         notifier = None
         if new_pilot_signature[6]:
@@ -553,6 +584,8 @@ def reload_runtime(new_config):
         pilot_signature = new_pilot_signature
     if case_manager is not None and case_manager.notifier is not None:
         case_manager.notifier.store_name = str((new_config.get("store") or {}).get("name", "")).strip()[:80]
+    configure_hand_in_bag(pilot_config.get("hand_in_bag", {}) or {}, pilot_enabled,
+                          int(new_detector_config.get("imgsz", 640)))
     for name, camera in desired.items():
         if name not in captures:
             captures[name] = Capture(camera["source"], connection=connection_config,
@@ -597,6 +630,12 @@ def reload_runtime(new_config):
 
     performance = new_config.get("performance", {})
     inference_interval = 1.0 / max(float(performance.get("inference_fps", 5)), 1.0)
+    scheduler.configure(
+        float(performance.get("inference_fps", 5)),
+        float(performance.get("idle_inference_fps", 1)),
+        float(performance.get("idle_after_seconds", 5)),
+        bool(performance.get("motion_wakeup", True)),
+    )
     display_interval = 1.0 / max(float(performance.get("display_fps", 20)), 1.0)
     display_size = tuple(performance.get("display_size", [640, 360]))
     camera_timeout = float(performance.get("camera_timeout_seconds", 5))
@@ -618,8 +657,51 @@ def reload_runtime(new_config):
                                continuous_recorders)
 
 
+def configure_hand_in_bag(hand_config, pilot_enabled, imgsz):
+    """Load the pose model and the hand-in-bag rule when the pilot uses them."""
+    global pose_estimator, pose_signature, hand_in_bag_detector, hand_in_bag_signature, object_interval
+
+    enabled = bool(pilot_enabled and hand_config.get("enabled", True))
+    pose_path = Path(hand_config.get("pose_model_path", "models/yolov8n-pose.pt"))
+    if not pose_path.is_absolute():
+        pose_path = BASE_DIR / pose_path
+    signature = (enabled, str(pose_path), imgsz)
+    if signature != pose_signature:
+        pose_estimator = None
+        if enabled:
+            try:
+                pose_estimator = PoseEstimator(str(pose_path), detector.confidence, imgsz)
+            except Exception:
+                LOGGER.exception("Regra de mão na mochila/bolsa indisponível: o modelo de pose não carregou")
+        # The person source changes (pose or detector): restart the tracks.
+        for name in captures:
+            detector.reset_camera(name)
+        pose_signature = signature
+    if pose_estimator is not None:
+        pose_estimator.confidence = detector.confidence
+    object_interval = 1.0 / max(float(hand_config.get("object_detection_fps", 2.5)), 0.5)
+    rule = (
+        float(hand_config.get("bag_confidence", 0.35)),
+        int(hand_config.get("min_observations", 2)),
+        float(hand_config.get("window_seconds", 10)),
+        float(hand_config.get("products_zone_seconds", 60)),
+        bool(hand_config.get("require_products_zone", True)),
+    )
+    if pose_estimator is None or interaction_extractor is None:
+        hand_in_bag_detector = None
+    elif hand_in_bag_detector is None or rule != hand_in_bag_signature:
+        hand_in_bag_detector = HandInBagDetector(
+            bag_confidence=rule[0], min_observations=rule[1], window_seconds=rule[2],
+            products_zone_seconds=rule[3], require_products_zone=rule[4],
+        )
+        LOGGER.info("Regra de mão na mochila/bolsa ativa (pose + objetos a %.1f/s)", 1.0 / object_interval)
+    hand_in_bag_signature = rule
+    detector.configure_class_confidence(
+        {label: rule[0] for label in BAG_LABELS} if hand_in_bag_detector is not None else {})
+
+
 def refresh_store_activation():
-    global production_active, interaction_extractor, visit_case_engine, exit_watcher
+    global production_active, scene_testing, interaction_extractor, visit_case_engine, exit_watcher
 
     notifier = case_manager.notifier if case_manager is not None else None
     destination, test = "", "unlinked"
@@ -634,16 +716,30 @@ def refresh_store_activation():
                 with local_database(DATA_DIR) as db:
                     test = proof(db, "local", destination)
         active = interaction_extractor is not None and store_activation.status(config, destination, test)["active"]
+        scenes = (not active and interaction_extractor is not None
+                  and store_activation.scene_test_running(config))
     except Exception:
         LOGGER.exception("Falha ao verificar a ativação da loja")
-        active = False
-    if active != production_active:
+        active = scenes = False
+    if (active, scenes) != (production_active, scene_testing):
         if interaction_extractor is not None:
             interaction_extractor = InteractionExtractor(product_classes=pilot_signature[2])
             visit_case_engine = VisitCaseEngine(minimum_checkout_seconds=pilot_signature[3])
             exit_watcher = ExitWatcher(absence_seconds=pilot_signature[16])
+            if hand_in_bag_detector is not None:
+                hand_in_bag_detector.reset()
         production_active = active
-        LOGGER.info("Loja %s", "ativa para ocorrências e alertas" if active else "em configuração")
+        scene_testing = scenes
+        LOGGER.info("Loja %s", "ativa para ocorrências e alertas" if active else
+                    "em teste de cenas (sem alertas)" if scenes else "em configuração")
+
+
+def record_scene_exit(exit_fact):
+    """Evaluate an exit during the activation scene test and record the outcome only."""
+    outcome = scene_outcome(visit_case_engine, exit_fact)
+    store_activation.record_scene_outcome(outcome)
+    LOGGER.info("Teste de cenas: saída %s, %d item(ns), %s", outcome["visit_id"], outcome["items"],
+                f"caso {outcome['severity']} ({', '.join(outcome['reasons'])})" if outcome["case"] else "sem caso")
 
 
 reload_runtime(config)
@@ -693,6 +789,8 @@ try:
                     if exit_watcher is not None:
                         exit_watcher.reset_camera(name)
                     engines[name].reset_tracks()
+                    scheduler.reset(name)
+                    last_object_run.pop(name, None)
                     last_people[name] = []
                     last_associations[name] = {}
                     last_connection_generations[name] = generation
@@ -707,21 +805,38 @@ try:
                 events = []
                 newest_packet = packet_index == len(packets) - 1
                 try:
-                    if newest_packet and packet_now - last_inference[name] >= inference_interval:
+                    if newest_packet and scheduler.due(name, packet_now, frame):
                         analysis_started = time.perf_counter()
-                        last_people[name] = detector.detect(frame, camera_id=name)
+                        if pose_estimator is not None:
+                            run_objects = packet_now - last_object_run.get(name, float("-inf")) >= 0.9 * object_interval
+                            detections = detector.detect(frame, camera_id=name,
+                                                         people=pose_estimator.estimate(frame),
+                                                         run_objects=run_objects)
+                            if run_objects:
+                                last_object_run[name] = packet_now
+                        else:
+                            detections = detector.detect(frame, camera_id=name)
+                        # Low-confidence bags only feed the hand-in-bag rule.
+                        last_people[name] = detector.visible(detections)
                         last_associations[name] = (
                             visit_registry.observe(name, last_people[name], frame, observed_at=wall_now)
                             if visit_registry is not None else {}
                         )
                         events = engines[name].process(last_people[name], frame.shape)
                         if interaction_extractor is not None:
-                            if production_active:
+                            if production_active or scene_testing:
                                 for fact in interaction_extractor.process(
                                     name, last_people[name], last_associations[name],
                                     engines[name].zones, frame.shape, wall_now,
                                 ):
                                     visit_case_engine.observe(fact)
+                                if hand_in_bag_detector is not None:
+                                    for fact in hand_in_bag_detector.process(
+                                        name, detections, last_associations[name],
+                                        engines[name].zones, frame.shape, wall_now,
+                                        bags=detector.last_raw_objects(name),
+                                    ):
+                                        visit_case_engine.observe(fact)
                             crossings = exit_watcher.observe(
                                 name, last_people[name], last_associations[name],
                                 engines[name].zones, frame.shape, wall_now,
@@ -739,6 +854,8 @@ try:
                                     event["visit_id"] = association.visit_id
                                     event["association_status"] = association.status
                         PERFORMANCE.analysis(name, time.perf_counter() - analysis_started)
+                        scheduler.analyzed(name, packet_now, frame,
+                                           any(item.label == "person" for item in last_people[name]))
                         last_inference[name] = packet_now
                     annotated = renderer.draw(frame, last_people[name], last_associations[name])
                     draw_zones(annotated, engines[name].zones)
@@ -770,6 +887,12 @@ try:
                 if capture.status()["state"] == "connected" and now - last_seen.get(name, 0) <= camera_timeout
             }
             for exit_fact in exit_watcher.poll(time.time(), visit_registry.visits, connected_cameras):
+                if scene_testing and not production_active:
+                    try:
+                        record_scene_exit(exit_fact)
+                    except Exception:
+                        LOGGER.exception("Falha ao registrar a saída do teste de cenas")
+                    continue
                 if not production_active:
                     continue
                 case = visit_case_engine.observe(exit_fact)
@@ -793,10 +916,11 @@ try:
             try:
                 output_dir = case_directory(config, DATA_DIR).parent
                 output_dir.mkdir(parents=True, exist_ok=True)
-                disk = shutil.disk_usage(output_dir)
-                if disk.total and disk.free / disk.total < 0.15:
+                disk = disk_snapshot(output_dir)
+                METRICS.record("disk", **disk)
+                if disk["total_bytes"] and disk["free_bytes"] / disk["total_bytes"] < 0.15:
                     LOGGER.warning("Espaço livre para gravações baixo: %.1f%% (%d bytes)",
-                                   100 * disk.free / disk.total, disk.free)
+                                   100 * disk["free_bytes"] / disk["total_bytes"], disk["free_bytes"])
                 if case_manager is not None:
                     cleanup_deleted_cases(case_manager.directory)
                     queues = (DATA_DIR / "state" / "telegram-outbox.sqlite3",

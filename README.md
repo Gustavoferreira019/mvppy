@@ -33,7 +33,11 @@ O núcleo executa uma inferência com a união das classes usadas pelas câmeras
 
 O modelo OpenVINO `person-reidentification-retail-0287` extrai uma descrição visual da pessoa. `tracking/visits.py` combina essa descrição com tempo e presença simultânea para associar rastros locais de câmeras diferentes a uma visita temporária. Empates e associações fracas permanecem separados e são marcados como incertos. O ID não identifica civilmente uma pessoa e pode errar quando roupa, luz ou ângulo mudam.
 
-`events/interactions.py` observa objetos genéricos que o YOLO consegue detectar em uma área do tipo **Produtos**: garrafa, copo, notebook e celular. Movimento após proximidade de uma pessoa gera uma hipótese de retirada; proximidade estável de outra pessoa gera hipótese de transferência; objeto visível sem pessoa pode indicar devolução ou item deixado para trás. O desaparecimento de um objeto perto de uma bolsa gera hipótese de ocultação. Essas regras não reconhecem latas, SKUs, produtos pequenos, mãos, pagamento ou ocultação em roupas.
+`events/interactions.py` observa objetos genéricos que o YOLO consegue detectar em uma área do tipo **Produtos**: garrafa, copo, notebook e celular. Movimento após proximidade de uma pessoa gera uma hipótese de retirada; proximidade estável de outra pessoa gera hipótese de transferência; objeto visível sem pessoa pode indicar devolução ou item deixado para trás. O desaparecimento de um objeto perto de uma bolsa gera hipótese de ocultação. Essas regras não reconhecem latas, SKUs, produtos pequenos, pagamento ou ocultação em roupas.
+
+`events/hand_in_bag.py` cobre o maior risco da seção 10: como o detector genérico não vê a maioria dos produtos, a regra olha o **gesto**. O modelo de pose (`detector/pose.py`, `yolov8n-pose`) encontra as pessoas e os pontos do corpo; quando um punho fica dentro da caixa de uma mochila, bolsa ou mala próxima à pessoa em pelo menos 2 análises dentro de 10 segundos, e a pessoa passou pela área **Produtos** no último minuto, nasce o fato `hand_in_bag`. Em `events/visit_rules.py` ele vira um "item não identificado" da visita: sem passagem pelo Totem o caso é **Revisar** (`totem_nao_observado` + `mao_na_bolsa`); com passagem pelo Totem depois do gesto, **Atenção** (`mao_na_bolsa`); e o gesto feito depois de tempo suficiente no Totem é tratado como guardar as compras e não abre caso. Num conjunto público de vídeos encenados (MNNIT, 182 vídeos, licença CC BY 4.0), esse critério marcou 58% dos furtos e 12% dos vídeos normais; o detector genérico sozinho ficou no nível do acaso. É um indício para revisão, não prova.
+
+Com a regra ligada (`pilot.hand_in_bag.enabled`, padrão `true`), as pessoas vêm do pose a cada análise e o detector de objetos roda a `object_detection_fps` (padrão 2,5 por segundo), reaproveitando as últimas caixas de objetos entre uma execução e outra. Mochila, bolsa e mala são aceitas a partir de `bag_confidence` (0,35), abaixo da confiança geral, porque com 0,5 o sinal caía para 36% dos furtos; essas detecções extras alimentam só esta regra (`Detector.visible` as remove das demais). Sem o modelo de pose, o núcleo registra o motivo no log e volta ao detector sozinho. `scripts/testar_mao_na_bolsa.py` roda a regra em vídeos pelo mesmo código do núcleo, para conferir cenas encenadas (ver "Teste da regra em vídeos" no PILOTO.md).
 
 `events/visit_rules.py` acumula o tempo observado na área **Totem** por item, reiniciando a contagem para um novo item. Quando a pessoa deixa a área **Saída** e não reaparece por 3 segundos, o motor pode abrir um caso se o item ainda estiver associado a ela e não houver passagem observada no totem, o tempo observado for menor que `pilot.minimum_checkout_seconds` ou houver hipótese de ocultação. Um caso é sempre **possível ocorrência para revisão**, nunca confirmação de furto. A câmera de saída precisa continuar conectada; o desaparecimento da imagem não prova que a pessoa cruzou a porta. O sistema ainda não recebe transações do totem.
 
@@ -88,7 +92,7 @@ O modelo de reidentificação foi baixado da origem oficial do Open Model Zoo e 
 | `config/config.yaml` | Configuração persistida das câmeras e parâmetros do sistema. |
 | `config/config.template.yaml` | Configuração inicial vazia usada para criar cada pacote de cliente. |
 | `docs/cliente/` | Manual do usuário e notas de versão distribuídos com o instalador. |
-| `models/` | Peso YOLO de detecção e modelo OpenVINO de reidentificação usados pelo monitoramento, com avisos de licença. |
+| `models/` | Pesos YOLO de detecção e de pose e modelo OpenVINO de reidentificação usados pelo monitoramento, com avisos de licença. |
 
 ## Requisitos de desenvolvimento
 
@@ -218,9 +222,23 @@ detector:
 
 performance:
   inference_fps: 5
+  idle_inference_fps: 1
+  idle_after_seconds: 5
+  motion_wakeup: true
   display_fps: 20
   display_size: [640, 360]
   camera_timeout_seconds: 5
+
+pilot:
+  hand_in_bag:
+    enabled: true
+    pose_model_path: models/yolov8n-pose.pt
+    object_detection_fps: 2.5
+    bag_confidence: 0.35
+    min_observations: 2
+    window_seconds: 10
+    products_zone_seconds: 60
+    require_products_zone: true
 
 events:
   cooldown_seconds: 10
@@ -234,6 +252,8 @@ recording:
 ```
 
 Prefira alterar o YAML pelo painel. A lista `detector.classes` define as classes analisadas; use os nomes do modelo COCO em inglês ou deixe a lista vazia para analisar todas as classes disponíveis. Se for necessário editar manualmente, mantenha `source`, `id`, `zone` e `enabled` válidos. O `app.py` recarrega o arquivo quando seu conteúdo muda e atualiza as câmeras e classes em runtime.
+
+**Análise reduzida sem pessoas (seção 9.1):** cada câmera é analisada `inference_fps` vezes por segundo enquanto há gente na imagem. Depois de `idle_after_seconds` sem nenhuma pessoa, passa a `idle_inference_fps` (1 por segundo). Com `motion_wakeup`, uma mudança na imagem (comparação barata de uma miniatura de 96×54 em tons de cinza) antecipa a análise, e a primeira pessoa encontrada devolve a câmera à frequência normal. Câmeras novas ou reconectadas começam na frequência normal. Para desligar a redução, use `idle_inference_fps` igual a `inference_fps`. O efeito aparece nas métricas como `analyses_per_second` menor nas câmeras vazias (`detector/scheduling.py`).
 
 `capture.connection` é uma configuração avançada do sistema. Para fontes de rede, o VIGIL.AI limita a abertura do stream, a espera por quadro e as tentativas de reconexão. Quando uma câmera cai, as tentativas seguem um backoff de `reconnect_initial_seconds` até `reconnect_max_seconds`; após `reconnect_stable_seconds` de vídeo estável, a próxima falha volta ao intervalo inicial.
 
@@ -267,6 +287,7 @@ O núcleo mede o que o piloto precisa avaliar e grava em `logs\metricas\metricas
 | `performance` | A cada 5 minutos | CPU média e máxima do VIGIL.AI (núcleo e leitores de captura) e do computador, memória máxima; por câmera, quadros recebidos e análises por segundo, tempo médio e máximo de análise e quadros descartados na gravação |
 | `camera_outage` | Fim de cada período sem imagem, mesmo curto e sem alerta | `camera_id`, `since`, `until`, `seconds` |
 | `delivery` | Alerta ou clipe entregue ao Telegram | `case_id`, `message` (`alert` ou `evidence`), `seconds` desde a saída do cliente, `attempts` |
+| `disk` | A cada hora, na rotina de retenção | `free_bytes` e `total_bytes` do disco das gravações, `recordings_bytes` ocupados pela pasta de gravações |
 
 O mesmo resumo de desempenho aparece no `core-*.log`, e a entrega registra "Caso … entregue N s após a saída". O valor ao vivo, medido nos últimos 5 segundos, fica em `performance` no `runtime_status.json`. Um intervalo sem linhas `performance` indica que o núcleo esteve parado; se faltar `core_stopped` antes do `core_started` seguinte, o encerramento foi abrupto (falha ou desligamento). O tempo de `evidence` inclui a espera pelo vídeo posterior à saída e, para clipes retidos pela cota, a espera até a liberação. Para comparar esses números com as metas do piloto, use `scripts/relatorio_piloto.py`, descrito em [docs/desenvolvimento/PILOTO.md](docs/desenvolvimento/PILOTO.md#relatório-do-piloto).
 
@@ -274,30 +295,46 @@ O mesmo resumo de desempenho aparece no `core-*.log`, e a entrega registra "Caso
 
 ```powershell
 python -m unittest discover -s tests -v
-python -m py_compile app.py setup_server.py runtime_paths.py capture\capture.py capture\worker.py capture\health.py capture\redaction.py observability\metrics.py scripts\relatorio_piloto.py scripts\benchmark_detector.py scripts\exportar_openvino.py tracking\reid.py tracking\visits.py events\interactions.py events\visit_rules.py events\exit_watcher.py recording\continuous.py recording\cases.py recording\review.py integrations\outbox.py integrations\telegram.py
+python -m py_compile app.py setup_server.py runtime_paths.py licensing.py capture\capture.py capture\worker.py capture\health.py capture\redaction.py observability\metrics.py scripts\relatorio_piloto.py scripts\benchmark_detector.py scripts\exportar_openvino.py scripts\testar_mao_na_bolsa.py detector\pose.py detector\scheduling.py events\hand_in_bag.py tracking\reid.py tracking\visits.py events\interactions.py events\visit_rules.py events\exit_watcher.py recording\continuous.py recording\cases.py recording\review.py integrations\outbox.py integrations\telegram.py
 git status --short
 ```
 
 Não inclua ambiente virtual, clipes, estados de execução, caches, builds ou credenciais no commit. O `.gitignore` do projeto já cobre esses artefatos. Se um cliente fornecer uma configuração real, remova usuários, senhas, IPs públicos e URLs privadas antes de compartilhá-la.
 
-## Motor de inferência do detector
+## Desempenho do detector
 
-O detector de pessoas e objetos (`yolov8n`) roda por padrão com o **OpenVINO**, o motor da Intel para CPU que o projeto já usa na reidentificação. Os pesos são os mesmos do `models/yolov8n.pt`, só convertidos, então as detecções e as regras não mudam. Num teste limitado a 4 processadores lógicos de um i5-11400H, simulando um mini PC, o tempo por análise caiu de cerca de 60 ms (PyTorch) para 34 ms. Com 4 câmeras a 5 análises por segundo, a carga estimada passou de 1,20 (acima da capacidade) para 0,69, dentro da meta de 70% da seção 9.1.
+O detector (`yolov8n`) e o pose (`yolov8n-pose`) rodam por padrão com o **OpenVINO INT8 na CPU**: os mesmos pesos, quantizados (as contas usam números de 8 bits, que o processador calcula mais rápido). Medições num i5-11400H, com câmera RTSP e o núcleo completo:
 
-- O modelo convertido fica em `models/yolov8n_openvino_model/`, ignorado pelo Git. Em desenvolvimento, gere-o com `.\venv\Scripts\python.exe scripts\exportar_openvino.py`; a build o gera sozinha para o instalador.
-- Sem essa pasta, ou se ela não carregar, o núcleo usa o PyTorch e registra o motivo no `core-*.log`. O log de início sempre informa o motor em uso (`Detector: motor OpenVINO`).
-- Para forçar o PyTorch, defina `VIGILAI_DETECTOR_BACKEND=pytorch` no ambiente ou no `config\vigilai.env` da pasta de dados e reinicie o núcleo. O modelo é exportado para `detector.imgsz` igual a 640; com outro valor, o núcleo usa o PyTorch até o modelo ser exportado de novo com `--imgsz`.
+| | PyTorch | OpenVINO INT8 |
+|---|---|---|
+| Núcleo, 4 processadores lógicos (simula o mini PC) | 100 a 119 ms por análise | **61 a 62 ms** |
+| Núcleo, 12 processadores lógicos | 61 a 66 ms | **29 a 33 ms** |
+| Benchmark, 4 processadores: detector / pose | 58 / 61 ms | **34 / 33 ms** |
+| Carga com 4 câmeras cheias de gente e a regra de mão na bolsa (4 processadores) | 1,80 | **1,01** |
+| Regra de mão na bolsa, 182 vídeos: furtos / alarmes falsos | 53 de 92 / 11 de 90 | **54 de 92 / 10 de 90** |
+
+A carga de 1,01 ainda passa da meta de 0,7 da seção 9.1 no pior caso. No uso real a média é menor, porque câmeras sem ninguém são analisadas 1 vez por segundo; o hardware do mini PC precisa ser confirmado com o benchmark e as métricas.
+
+- Os modelos INT8 ficam em `models/yolov8n_int8_openvino_model/` e `models/yolov8n-pose_int8_openvino_model/`, ignorados pelo Git. Em desenvolvimento, gere-os com `.\venv\Scripts\python.exe scripts\exportar_openvino.py`; a build os gera sozinha para o instalador.
+- A quantização é calibrada com o COCO128 (128 fotos públicas do COCO, padrão do Ultralytics para INT8), baixado uma vez para `state/` e conferido por SHA256. Só as imagens são usadas, sem anotações, porque as do COCO128 não têm os pontos do corpo do pose. A ferramenta da Intel que quantiza (NNCF) é instalada em `state/nncf-<versão>` com as versões de `scripts/requirements-int8.txt`, fora do ambiente do projeto, para não levar SciPy e outras bibliotecas ao instalador.
+- Sem o modelo INT8, com ele exportado para outro `detector.imgsz` ou se ele não carregar, o núcleo usa o PyTorch e registra o motivo no `core-*.log`. O log de início sempre informa o motor (`Detector: motor OpenVINO INT8 na CPU`). `VIGILAI_DETECTOR_BACKEND=pytorch` no `config\vigilai.env` força o PyTorch.
+- O OpenVINO é sempre executado na CPU (`detector.detector.OpenVINOModel`), por dois problemas do Ultralytics encontrados na Alpha 0.4.1:
+  - sem um dispositivo explícito, ele compila para AUTO, que passa a inferência para a placa de vídeo integrada. Com poucas análises por segundo, a placa adormece entre elas e algumas inferências passaram de 1 s;
+  - ler os nomes das classes antes da primeira análise monta uma cópia extra do modelo em AUTO, que deixava cada inferência cerca de 20 ms mais lenta com 4 processadores. Por isso a primeira análise é feita na CPU logo ao carregar.
+
+**Histórico.** A Alpha 0.4.1 adotou o OpenVINO comum (FP32) com base num benchmark que o mostrava 1,8 vez mais rápido. A medição estava errada: o OpenVINO rodava na placa de vídeo, que limitar os processadores não limita, e as chamadas seguidas a mantinham acordada. No núcleo ele ficou mais lento (213 a 245 ms por análise). Forçado na CPU, o OpenVINO FP32 empatou ou perdeu para o PyTorch; o ganho veio da quantização INT8.
 
 ### Benchmark do detector
 
-`scripts\benchmark_detector.py` compara os dois motores na máquina em que roda, passando pelo mesmo `Detector.detect` do núcleo, com o rastreamento. O objetivo é confirmar, no hardware candidato a mini PC, que o OpenVINO é a escolha certa e quantas câmeras cabem na meta de CPU.
+`scripts\benchmark_detector.py` mede, na máquina em que roda e com o motor do núcleo, o detector pelo mesmo `Detector.detect` do núcleo (com o rastreamento) e o pose da regra de mão na bolsa. O objetivo é confirmar, no hardware candidato a mini PC, quantas câmeras cabem na meta de CPU.
 
 ```powershell
 .\venv\Scripts\python.exe scripts\benchmark_detector.py --video clipe.mp4 --cameras 4 --fps 5
 .\venv\Scripts\python.exe scripts\benchmark_detector.py --cpus 4     # simula um computador com 4 processadores lógicos
+.\venv\Scripts\python.exe scripts\benchmark_detector.py --comparar   # mede também o PyTorch
 ```
 
-O resultado mostra o tempo mediano e o p95 de cada motor, a carga estimada para as câmeras informadas (segundos de processamento por segundo de vídeo; 1,0 ocupa todo o tempo do núcleo) e uma conclusão: qual motor usar e se a carga fica abaixo de 0,7. Sem `--video`, o script usa um clipe de `events/clips` ou quadros sintéticos; o conteúdo da imagem quase não altera o tempo. `--json` grava os números. A carga não inclui decodificação, gravação nem reidentificação, então a real é um pouco maior. Na versão instalada, sem Python, a mesma comparação é feita pelas métricas: anote `analysis_ms_avg` em `logs\metricas`, troque o motor com `VIGILAI_DETECTOR_BACKEND`, reinicie o núcleo e compare.
+O resultado mostra o tempo mediano e o p95 do detector e do pose, a carga para as câmeras informadas com e sem a regra (segundos de processamento por segundo de vídeo; 1,0 ocupa todo o tempo do núcleo) e quantas câmeras com gente cabem na meta de 0,7. As chamadas têm uma pausa de 0,1 s entre si, como no núcleo: chamadas seguidas sem pausa podem dar números melhores que o uso real, como aconteceu com o OpenVINO na 0.4.1. Com `--comparar`, o resultado diz qual motor foi mais rápido e, se for o PyTorch, como forçá-lo. Sem `--video`, o script usa um clipe de `events/clips` ou quadros sintéticos. `--json` grava os números. A carga não inclui decodificação, gravação nem reidentificação, então a real é um pouco maior. Na versão instalada, sem Python, o equivalente são as métricas de desempenho (`analysis_ms_avg` e `analyses_per_second` em `logs\metricas`): anote os valores, troque o motor com `VIGILAI_DETECTOR_BACKEND`, reinicie o núcleo e compare.
 
 ## Build para distribuição
 
@@ -310,6 +347,8 @@ O build depende do PyInstaller e das dependências instaladas no ambiente virtua
 ```
 
 `--name` é obrigatório e recebe o identificador da versão. Por exemplo, `--name alpha-0.4.0` gera em `dist/` o instalador `VigilAI-alpha-0.4.0-Setup.exe` e `VigilAI-alpha-0.4.0-SHA256SUMS.txt`, com o hash para conferir o arquivo entregue.
+
+**Câmeras por plano:** a build grava em `VERSION.json` quantas câmeras ativas o plano permite, por padrão 4. Para um plano maior, gere o instalador com `--cameras N` (de 1 a 64), por exemplo `.\scripts\build-release.ps1 --name alpha-0.5.0 --cameras 8`, e use um nome que identifique o plano. O `VERSION.json` fica em `C:\Program Files\VIGIL.AI`, que só administradores alteram. O painel recusa ativar uma câmera além do limite, e o núcleo usa só as primeiras câmeras ativas da configuração, na ordem do cadastro, e registra no log as ignoradas. Câmeras desativadas não contam. Em desenvolvimento, sem `VERSION.json`, o limite é 4, ou o valor de `VIGILAI_CAMERA_LIMIT`. A regra fica em `licensing.py`; mais tarde, uma licença assinada pela equipe ou pela nuvem substitui essa leitura.
 
 Para versões de teste, use nomes que não se confundam com entregas, como `alpha-0.4.0-teste1`. A build executa os testes automatizados antes de empacotar e para se algum falhar. `--skip-tests` pula essa etapa; use só para diagnóstico.
 

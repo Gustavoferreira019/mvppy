@@ -43,8 +43,16 @@
       <legend>Teste presencial do instalador</legend>
       <label><input type="checkbox" id="activationTrajectory"> Validei o percurso da entrada até a saída, passando pelos produtos e pelo totem.</label>
       <label><input type="checkbox" id="activationDirection"> Testei os cruzamentos nas portas e confirmei que o sistema distinguiu entrada de saída.</label>
+      <label><input type="checkbox" id="activationLighting"> A iluminação é suficiente em todo o horário de funcionamento, inclusive à noite.</label>
+      <label><input type="checkbox" id="activationSignage"> A placa de aviso de monitoramento está instalada.</label>
       <button type="button" class="secondary" data-activation="checks">Salvar checklist</button>
     </fieldset>
+    <div class="activation-scenes"><h3>Cenas de teste</h3>
+      <p id="activationScenesHelp"></p>
+      <p id="activationScenesState" role="status"></p>
+      <div class="actions"><button type="button" class="secondary" data-activation="scenes/start">Iniciar cenas de teste</button></div>
+      <table id="activationScenes" hidden><thead><tr><th>Saída</th><th>Câmera</th><th>Itens</th><th>Resultado</th><th>Cena</th></tr></thead><tbody></tbody></table>
+    </div>
     <div class="activation-telegram"><h3>Entrega pelo Telegram</h3>
       <p id="activationTelegram"></p>
       <div class="actions">
@@ -58,28 +66,98 @@
   const activationChecks = activation.querySelector('#activationChecks');
   const trajectory = activation.querySelector('#activationTrajectory');
   const direction = activation.querySelector('#activationDirection');
+  const lighting = activation.querySelector('#activationLighting');
+  const signage = activation.querySelector('#activationSignage');
+  const sceneRows = activation.querySelector('#activationScenes tbody');
+  const sceneNames = {paid: 'Com pagamento', unpaid: 'Sem pagamento'};
+  const severityNames = {review: 'Revisar', attention: 'Atenção'};
+  // Same wording as the case list (setup_server.py).
+  const reasonNames = {totem_nao_observado: 'totem não observado', tempo_no_totem_curto: 'tempo no totem curto',
+    possivel_ocultacao: 'possível ocultação', mao_na_bolsa: 'mão na mochila/bolsa', associacao_incerta: 'associação incerta'};
   let activationData;
   let activationBusy = false;
+
+  function paintScenes(data) {
+    const scenes = data.scenes;
+    const settings = scenes.settings;
+    const button = activation.querySelector('[data-activation="scenes/start"]');
+    button.textContent = scenes.started_at ? 'Recomeçar cenas de teste' : 'Iniciar cenas de teste';
+    activation.querySelector('#activationScenesHelp').textContent =
+      `Com o teste iniciado, faça ${settings.paid} cena(s) pegando um produto e pagando no Totem por pelo menos ` +
+      `o tempo mínimo, e ${settings.unpaid} pegando um produto e saindo sem pagar. Use um produto que o sistema ` +
+      'reconhece (garrafa ou copo, por exemplo). Cada saída aparece abaixo com o resultado do sistema; indique ' +
+      `qual cena ela foi. Aprovado: nenhuma cena com pagamento abre caso e pelo menos ${scenes.min_unpaid_cases} ` +
+      `das ${settings.unpaid} sem pagamento abrem. Durante o teste não há alertas.`;
+    const paid = scenes.paid, unpaid = scenes.unpaid;
+    const progress = `Com pagamento: ${paid.done} de ${paid.required} (${paid.cases} abriram caso) · ` +
+      `Sem pagamento: ${unpaid.done} de ${unpaid.required} (${unpaid.cases} abriram caso).`;
+    activation.querySelector('#activationScenesState').textContent = !scenes.started_at
+      ? (data.trajectory_approved ? 'Teste ainda não iniciado.' : 'Salve os testes de percurso para liberar as cenas.')
+      : scenes.passed ? 'Aprovado. ' + progress
+      : scenes.failed ? 'Reprovado: revise as áreas Totem e Saída e recomece o teste. ' + progress
+      : (scenes.running ? 'Em andamento. ' : '') + progress;
+    const table = activation.querySelector('#activationScenes');
+    table.hidden = !scenes.outcomes.length;
+    sceneRows.replaceChildren();
+    for (const outcome of scenes.outcomes) {
+      const row = document.createElement('tr');
+      const time = new Date(outcome.exit_at * 1000).toLocaleTimeString('pt-BR');
+      const result = outcome.case
+        ? 'Caso ' + (severityNames[outcome.severity] || '') + (outcome.reasons.length ? ' · ' + outcome.reasons.map(reason => reasonNames[reason] || reason).join(', ') : '')
+        : 'Sem caso';
+      for (const text of [time, outcome.camera || '', String(outcome.items ?? ''), result]) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      const cell = document.createElement('td');
+      const select = document.createElement('select');
+      select.dataset.visit = outcome.visit_id;
+      select.disabled = !scenes.running;
+      for (const [value, label] of [['', '—'], ['paid', sceneNames.paid], ['unpaid', sceneNames.unpaid]]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        option.selected = (scenes.labels[outcome.visit_id] || '') === value;
+        select.append(option);
+      }
+      cell.append(select);
+      row.append(cell);
+      sceneRows.append(row);
+    }
+  }
 
   function updateActivationControls() {
     const valid = trajectory.checked && direction.checked;
     const approved = activationData?.trajectory_approved;
+    const site = activationData?.site || {};
+    const siteChanged = lighting.checked !== Boolean(site.lighting) || signage.checked !== Boolean(site.signage);
+    const siteReady = lighting.checked && signage.checked;
     activationChecks.disabled = activationBusy || !activationData?.coverage_complete;
-    activation.querySelector('[data-activation="checks"]').disabled = !valid || approved;
+    activation.querySelector('[data-activation="checks"]').disabled = !valid || (approved && !siteChanged);
+    activation.querySelector('[data-activation="scenes/start"]').disabled = activationBusy || !approved ||
+      activationData?.active;
     activation.querySelector('[data-activation="test"]').disabled = activationBusy ||
       !activationData?.telegram_linked || activationData.telegram_test === 'confirmed';
     activation.querySelector('[data-activation="status"]').disabled = activationBusy;
     activation.querySelector('[data-activation="enable"]').disabled = activationBusy ||
       !activationData?.coverage_complete || activationData.active ||
-      (!valid && !approved) || activationData.telegram_test !== 'confirmed';
+      (!valid && !approved) || activationData.telegram_test !== 'confirmed' ||
+      !activationData.scenes?.passed || !siteReady;
   }
 
   function paintActivation(data) {
     if (data.coverage_revision !== activationData?.coverage_revision || data.trajectory_approved) {
       trajectory.checked = direction.checked = data.trajectory_approved;
     }
+    if (!activationData || JSON.stringify(data.site) !== JSON.stringify(activationData.site)) {
+      lighting.checked = Boolean(data.site?.lighting);
+      signage.checked = Boolean(data.site?.signage);
+    }
     activationData = data;
+    paintScenes(data);
     activation.querySelector('#activationState').textContent = data.active ? 'Ativa' :
+      data.scenes?.running ? 'Em teste de cenas (sem alertas)' :
       data.telegram_test === 'unavailable' ? 'Validação do Telegram temporariamente indisponível' :
       data.coverage_complete ? 'Aguardando conclusão do checklist' : 'Em configuração';
     const labels = {entrance: 'Entrada', products: 'Produtos', checkout: 'Totem', exit: 'Saída'};
@@ -111,7 +189,7 @@
       descriptions[data.telegram_test] || descriptions.untested;
   }
 
-  async function requestActivation(action) {
+  async function requestActivation(action, extra = {}) {
     if (activationBusy) return;
     activationBusy = true;
     updateActivationControls();
@@ -119,7 +197,8 @@
     message.textContent = '';
     try {
       const submitted = {coverage_revision: activationData?.coverage_revision,
-        trajectory: trajectory.checked, direction: direction.checked};
+        trajectory: trajectory.checked, direction: direction.checked,
+        lighting: lighting.checked, signage: signage.checked, ...extra};
       const options = action === 'status' ? {cache: 'no-store'} : {method: 'POST',
         headers: {'Content-Type': 'application/json'}, body: JSON.stringify(submitted)};
       const response = await fetch('/activation/' + action, options);
@@ -128,6 +207,7 @@
       paintActivation(data);
       if (action === 'checks') message.textContent = 'Checklist do instalador salvo.';
       if (action === 'enable') message.textContent = 'Ativação salva.';
+      if (action === 'scenes/start') message.textContent = 'Teste de cenas iniciado. As saídas aparecem em alguns segundos.';
     } catch (error) {
       message.textContent = error.message || 'Falha ao consultar a ativação.';
     } finally {
@@ -141,6 +221,14 @@
     if (button) requestActivation(button.dataset.activation);
   });
   activationChecks.addEventListener('change', updateActivationControls);
+  sceneRows.addEventListener('change', event => {
+    const select = event.target.closest('select[data-visit]');
+    if (select) requestActivation('scenes/label', {visit_id: select.dataset.visit, kind: select.value});
+  });
+  // While the scene test runs, new exits show up without reloading the page.
+  setInterval(() => {
+    if (!activation.hidden && activationData?.scenes?.running && !activationBusy) requestActivation('status');
+  }, 5000);
 
   const sourcePanel = document.createElement('section');
   sourcePanel.id = 'sourceStep';

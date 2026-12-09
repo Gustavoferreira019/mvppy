@@ -35,6 +35,7 @@ from integrations.telegram import DeliveryError
 from integrations.activation_probe import local_database, proof, send_probe, test_document
 from monitoring_activation import LOCK as ACTIVATION_LOCK, StoreActivation, direct_destination, hub_destination
 from observability.logging_setup import configure_logging
+from licensing import camera_limit
 from runtime_paths import live_frame_path, load_environment_file, resolve_data_dir
 
 # APP_ROOT serve os arquivos do programa em desenvolvimento (ui/, MediaMTX);
@@ -405,7 +406,7 @@ class SetupHandler(BaseHTTPRequestHandler):
         # Posiciona o aviso de conexão imediatamente após o nome da câmera.
         page = page.replace("<p id='status' class='status'></p>\n<input id='cameraId'", "<input id='cameraId'")
         page = page.replace("<p id='nameStatus' class='status'></p>", "<p id='status' class='status'></p><p id='nameStatus' class='status'></p>")
-        page = page.replace(f"<h2>Câmeras cadastradas <span class='section-count'>{len(cameras)}</span></h2>", f"<div style='display:flex;align-items:center;justify-content:space-between;gap:16px'><h2 style='margin:0'>Câmeras cadastradas</h2><span class='section-count' style='font-size:11px;color:#667085;margin-left:auto'>{len(cameras)}</span></div>")
+        page = page.replace(f"<h2>Câmeras cadastradas <span class='section-count'>{len(cameras)}</span></h2>", f"<div style='display:flex;align-items:center;justify-content:space-between;gap:16px'><h2 style='margin:0'>Câmeras cadastradas</h2><span class='section-count' style='font-size:11px;color:#667085;margin-left:auto'>{len(cameras)} de {camera_limit()} do plano</span></div>")
         page = page.replace("</style>", ".camera-card-content{display:flex;align-items:center;gap:12px}.delete-current{background:#c62828!important;color:#fff!important}.delete-current:hover{background:#9f1d1d!important;color:#fff!important;transform:none}.section-count{display:inline;font-size:11px;font-weight:600;color:#667085;background:none;min-width:0;height:auto;margin-left:4px;padding:0;vertical-align:middle}#formTitle{margin-top:28px!important}.analysis-settings{display:grid;gap:10px;padding:16px;border:1px solid #e4e9f2;border-radius:12px;background:#f8fafc}.analysis-settings h3{margin:8px 0 0;font-size:16px}.detection-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}.detection-group{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:10px;border:1px solid #dfe5ef;border-radius:9px;background:#fff}.detection-group legend{width:100%;font-weight:700;font-size:13px;color:#344054;padding:0 4px}.detection-option{display:flex;align-items:center;gap:7px;margin:0;font-weight:500;color:#172033}.detection-option input{width:auto;margin:0}.zone-list{display:flex;flex-wrap:wrap;gap:7px}.zone-chip{border:1px solid #d0d5dd;background:#fff;color:#344054;padding:7px 10px;border-radius:8px;font-size:12px}.zone-chip.selected{border-color:#4169e1;background:#e9efff;color:#3154bd}</style>")
         page = page.replace("</style>", ".preview-shell{display:inline-block;width:fit-content;max-width:100%;vertical-align:top}.preview-shell img{display:block}</style>")
         page = page.replace("</style>", "#registeredList>h2{display:flex;align-items:center;justify-content:space-between}#registeredList>h2 .section-count{margin-left:auto}.section-header{display:flex;align-items:center;justify-content:space-between;gap:16px}.section-header h2{margin:0}.section-header .section-count{margin-left:auto}.camera-status:before{display:none}</style>")
@@ -669,7 +670,8 @@ setMonitoringView(false);
             try:
                 destination, test = activation_telegram(config, send=send)
             except (ValueError, DeliveryError) as error:
-                if route in {"/activation/status", "/activation/checks"}:
+                if route in {"/activation/status", "/activation/checks",
+                             "/activation/scenes/start", "/activation/scenes/label"}:
                     destination, test = "", "unavailable"
                 else:
                     return self._json({"error": str(error)}, 503)
@@ -680,6 +682,10 @@ setMonitoringView(false);
                 if route in {"/activation/checks", "/activation/enable"}:
                     return self._json(store.save(config, destination, test, submitted,
                                                  activate=route == "/activation/enable"))
+                if route == "/activation/scenes/start":
+                    store.start_scenes(config, submitted)
+                elif route == "/activation/scenes/label":
+                    store.label_scene(config, submitted)
                 return self._json(store.status(config, destination, test))
         except ValueError as error:
             return self._json({"error": str(error)}, 400)
@@ -869,7 +875,8 @@ refresh();
 
     def do_POST(self):
         route = urlsplit(self.path).path
-        if route in {"/activation/test", "/activation/checks", "/activation/enable"}:
+        if route in {"/activation/test", "/activation/checks", "/activation/enable",
+                     "/activation/scenes/start", "/activation/scenes/label"}:
             origin = self.headers.get("Origin", "")
             if origin and (urlsplit(origin).scheme != "http" or
                            urlsplit(origin).netloc != self.headers.get("Host", "")):
@@ -1215,6 +1222,14 @@ refresh();
             return self._respond("O clipe deve ter entre 2 e 60 segundos.", 400,
                                  "text/plain; charset=utf-8")
         enabled = previous.get("enabled", True) if previous else True
+        limit = camera_limit()
+        others = [camera for camera in cameras
+                  if camera.get("id") != camera_id and camera.get("name") != camera_name]
+        if enabled not in (False, 0, "false", "0") and sum(
+                camera.get("enabled", True) not in (False, 0, "false", "0") for camera in others) >= limit:
+            return self._respond(f"Seu plano permite até {limit} câmeras ativas. Exclua uma câmera "
+                                 "ou fale com o suporte para ampliar o plano.", 409,
+                                 "text/plain; charset=utf-8")
         entry = {
             "id": camera_id,
             "name": camera_name,
@@ -1274,7 +1289,7 @@ refresh();
             case_id = escape(case["case_id"])
             timestamp = datetime.fromtimestamp(float(case.get("ended_at", 0))).strftime("%d/%m/%Y %H:%M:%S")
             reasons = ", ".join(sorted({reason for item in case.get("items", []) for reason in item.get("reasons", [])}))
-            reason_labels = {"totem_nao_observado": "totem não observado", "tempo_no_totem_curto": "tempo no totem curto", "caixa_nao_observado": "totem não observado", "tempo_no_caixa_curto": "tempo no totem curto", "possivel_ocultacao": "possível ocultação", "associacao_incerta": "associação incerta"}
+            reason_labels = {"totem_nao_observado": "totem não observado", "tempo_no_totem_curto": "tempo no totem curto", "caixa_nao_observado": "totem não observado", "tempo_no_caixa_curto": "tempo no totem curto", "possivel_ocultacao": "possível ocultação", "mao_na_bolsa": "mão na mochila/bolsa", "associacao_incerta": "associação incerta"}
             readable_reasons = ", ".join(reason_labels.get(reason, reason) for reason in reasons.split(", ") if reason)
             video = ""
             if case.get("video_status") == "ready":
